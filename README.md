@@ -1,0 +1,311 @@
+# SAGE-Shield · 基于溯源图与 GraphSAGE 的智能家居 IoT 安全防护系统
+
+面向智能家居边缘网络的**实时流量监控 + 图神经网络零日异常检测**平台。
+后端用 FastAPI 沉淀设备-流量图，模型侧用两层 GraphSAGE 编码器 + 流量级边分类头，
+在 IoT-23 溯源图上训练后以归纳式（inductive）方式对家庭场景做域自适应微调与推理，
+前端是一套赛博风格的态势感知大屏，含 3D 智慧家居全息舱。
+
+> 本仓库只包含**运行所需的代码与数据**，克隆后按下面三步即可跑起完整演示。
+
+---
+
+## 一、环境要求
+
+| 项目 | 要求 |
+|------|------|
+| Python | 3.10 及以上（本项目在 3.12 / 3.14 上验证） |
+| 内存 | 建议 ≥ 4 GB（训练图 8771 节点 / 15000 条流） |
+| 显卡 | 不需要，CPU 训练即可（120 epoch 约 5–20 秒，取决于 CPU） |
+| 网络 | 启动与演示**完全离线**，前端字体、图表、图可视化均已本地化 |
+
+---
+
+## 二、快速启动
+
+### 1. 克隆仓库
+
+```bash
+git clone https://github.com/ACM555/SAGE-Shield.git
+cd SAGE-Shield
+```
+
+### 2. 安装依赖
+
+推荐用虚拟环境，避免和系统 Python 的包互相污染：
+
+```bash
+# Windows (PowerShell / CMD)
+python -m venv .venv
+.venv\Scripts\activate
+
+# macOS / Linux
+python3 -m venv .venv
+source .venv/bin/activate
+```
+
+```bash
+pip install -r requirements.txt
+```
+
+如果需要**体积更小的 CPU 版 PyTorch**（默认会装 CUDA 版，几百 MB 到 2 GB）：
+
+```bash
+pip install torch --index-url https://download.pytorch.org/whl/cpu
+pip install -r requirements.txt
+```
+
+### 3. 启动服务
+
+在**项目根目录**执行下面任意一种：
+
+```bash
+python run_server.py
+```
+
+```bash
+python -m uvicorn app:app --host 127.0.0.1 --port 8001
+```
+
+两种方式等价，`run_server.py` 额外做了工作目录固定和缺包提示。
+
+然后浏览器打开 <http://127.0.0.1:8001> 。
+
+> ⚠️ **必须在项目根目录启动。**
+> `database.py` 用的是相对路径 `sqlite:///./iot_security.db`，
+> 换到别的目录启动会在那里新建一个空库，表现为「大屏全是 0」。
+> 用 `python run_server.py` 启动则不受影响，它自己会切目录。
+
+---
+
+## 三、首次使用（三步看到完整效果）
+
+仓库**不包含** `iot_security.db`（运行时产物，已在 `.gitignore` 中），
+所以刚启动时是一个空库，大屏数值全为 0 —— 这是正常的，不是故障。
+
+按下面三步走：
+
+1. **注入场景数据**
+   左侧导航下方的 **「靶场兵棋推演控制台」** → 选择场景
+   （`APT Mirai 僵尸网络` / `LockBit 勒索传播` / `DNS 隐蔽发包泄露` / `DARPA TC 溯源图迁移`）
+   → 点击 **「注入上述专属数据集」**。
+
+   这一步只铺「流量 + 攻击链事实」，**不写任何告警**（注入后告警数应为 0），
+   用来证明后面命中的设备确实是模型算出来的，而不是预置的。
+
+2. **激活 AI 深度防御扫描**
+   点击 **「激活 AI 深度防御扫描」**。
+   后端会拉起 `vm_main_remote.py` 子进程：IoT-23 上静态训练 → 当前场景域自适应微调 → 归纳式推理，
+   训练日志、实测指标、命中设备会实时打到 **「本地边缘日志」** 页面。
+
+3. **查看结果**
+   - 「总览指挥舱」：告警面板、设备健康度、吞吐时序
+   - 「活跃威胁捕获」：高危设备列表与攻击链
+   - 「智慧家居全息舱」：被判定为攻击者的设备变红抖动，点击可下达隔离指令
+
+> 四个场景的参考结果（同机实测）：注入后告警 0 条；扫描后 Mirai 3 台 / LockBit 3 台 /
+> 数据泄露 1 台 / DARPA 3 台命中，误报 0 台。
+
+---
+
+## 四、目录结构
+
+```
+SAGE-Shield/
+├── app.py                      # FastAPI 后端：所有 HTTP 接口 + 告警判定策略
+├── database.py                 # SQLite ORM 模型（流量边 / 设备节点 / 告警 / 攻击链）
+├── vm_main_remote.py           # GraphSAGE 训练 + 域自适应 + 推理（模型实现主体）
+├── vm_main.py                  # 兼容旧入口，仅转发到 vm_main_remote.main()
+├── generate_attack_chains.py   # 四类攻击场景生成（流量 + 攻击链 + CSV 镜像导出）
+├── run_server.py               # 启动入口（固定工作目录 + 校验 uvicorn）
+├── verify_system.py            # 端到端自检脚本（四场景 + 幂等性 + 判定链路）
+├── mock_streamer.py            # 流量回放器：把 CSV 逐条 POST 到 /api/traffic，模拟实时流量
+├── requirements.txt
+├── static/                     # 前端单页应用（全部资源本地化，断网可用）
+│   ├── index.html              # 页面骨架 + 7 个视图 + 场景控制台
+│   ├── main.js                 # 导航路由、图表、各视图数据拉取
+│   ├── style.css               # 主样式
+│   ├── room3d.js / room3d.css  # 3D 智慧家居全息舱
+│   ├── fonts/                  # Orbitron + boxicons 字体文件
+│   └── vendor/                 # Chart.js、vis-network、boxicons 的本地副本
+└── iot_graph_data/
+    ├── nodes.csv               # 训练图节点表（IoT-23 子图，8771 个节点）
+    ├── edges.csv               # 训练图边表（15000 条流，带 Malicious/Benign 标签）
+    └── mock/                   # 运行期由场景生成器写出，不入库（仅保留目录）
+```
+
+**运行时自动生成、不入库的文件**：`iot_security.db`、`analysis_result.json`、
+`iot_graph_data/mock/*.csv`、`__pycache__/`。
+
+---
+
+## 五、可调参数
+
+告警判定需要**同时**满足两个条件，缺一不可：
+
+```text
+① 该设备「出边恶意流占比」≥ SAGE_PROB_THRESHOLD
+② 该设备「出向连接数」    ≥ SAGE_MIN_OUT_DEGREE   （即"高活跃"）
+```
+
+只满足 ② 的是普通枢纽设备，只满足 ① 的是低活动噪声，两者叠加才能挑出
+「正在主动发起恶意行为」的设备。默认 `0.5` 和 `5`，可用环境变量覆盖：
+
+```powershell
+# Windows PowerShell
+$env:SAGE_PROB_THRESHOLD="0.6"
+$env:SAGE_MIN_OUT_DEGREE="8"
+python run_server.py
+```
+
+```bash
+# macOS / Linux
+export SAGE_PROB_THRESHOLD=0.6
+export SAGE_MIN_OUT_DEGREE=8
+python run_server.py
+```
+
+---
+
+## 六、接口一览
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| GET | `/` | 主页面 |
+| GET | `/api/dashboard_stats` | 大屏总览指标 |
+| POST | `/api/traffic` | 接收单条流量（`mock_streamer.py` 走这个接口） |
+| POST | `/api/generate_data` | 注入场景，body `{"scenario":"mirai\|ransomware\|exfiltration\|darpa"}` |
+| POST | `/api/run_analysis` | 触发一次训练 + 推理 + 告警落库（耗时较长，前端已做等待态） |
+| GET | `/api/topology` | 拓扑图节点与边 |
+| GET | `/api/threat_types` | 告警按签名聚合（饼图） |
+| GET | `/api/attack_chains` | 攻击链步骤 |
+| GET | `/api/logs` | 边缘侧日志流 |
+| GET | `/api/node_info/{ip}` | 单设备详情（3D 全息舱用） |
+| GET | `/api/dataset/{表名}` | SQL 观测页，表名 `DeviceNode`/`TrafficLog`/`ThreatAlert`/`AttackChain` |
+| POST | `/api/mitigate` | 隔离设备，body `{"ip_address":"192.168.1.101"}` |
+
+---
+
+## 七、模型与数据说明
+
+**数据**：`iot_graph_data/` 是从 IoT-23 数据集（Zeek `conn.log.labeled`）抽取的子图，
+8771 个 IP 节点 / 15000 条连接流，恶意流 8308 条、良性流 6692 条。
+
+**为什么监督放在「边」而不是「节点」**：这份抓包里只有 1 台被控主机
+（`192.168.100.103`）向 2915 个目标横向扫描，按 IP 打标签只能得到 `1 / 8771` 的正样本，
+节点分类根本训不动。数据集真正提供的标签是**每条连接流**的 `Malicious / Benign`，
+所以监督放在边级，节点恶意分由出边聚合得到（"谁在发恶意流量，谁就是攻击者"）。
+
+**特征**：9 维节点特征（度、字节均值、时长、端口发散度、TCP/UDP 占比，重尾计数做 `log1p`）
++ 6 维流量级特征（单流字节、时长、目的端口、协议 one-hot）。
+训练图与实时图共用 `build_node_features()` 同一实现，保证特征空间严格对齐。
+
+**链路**：
+
+```text
+① 静态训练   IoT-23 图 → GraphSAGE 编码器 + 边分类头 → 真实测试集指标
+② 域自适应   当前场景流量图 + 攻击链派生的边标签 → 少样本微调 40 epoch（留出 40% 流做评估）
+③ 归纳推理   对实时库中每台设备打分：节点分 = 出边恶意流概率的均值
+④ 告警判定   prob ≥ 阈值 且 出向连接 ≥ 下限
+```
+
+同机参考指标（CPU，会因训练随机性有约 ±0.5% 波动）：
+Accuracy `0.9898` / Precision `0.9819` / Recall `1.0000` / F1 `0.9909` /
+FPR `0.0229` / ROC-AUC `0.9974`。
+
+---
+
+## 八、端到端自检
+
+服务启动后，另开一个终端：
+
+```bash
+python verify_system.py
+```
+
+脚本会依次跑四个场景、检查「注入后告警为 0 → 扫描后命中」的判定链路，
+并验证同一场景连续分析两次不会重复累加告警。
+
+想持续看到流量在动，可以用回放器把 CSV 逐条打进后端：
+
+```bash
+python mock_streamer.py
+```
+
+---
+
+## 九、常见问题
+
+**Q1：打开页面全是大屏数值 0，图表空白。**
+通常是工作目录不对，在别处生成了一个空库。用 `python run_server.py` 启动，
+或严格在项目根目录执行 `uvicorn`。确认仓库根目录下生成了 `iot_security.db`。
+
+**Q2：点「激活 AI 深度防御扫描」后提示「未取得模型指标」，告警一直是 0。**
+说明 `torch` / `torch_geometric` 没装上，后端降级成只做特征工程，不会产出模型结论。
+按 README 第二节装好 PyTorch 即可：
+
+```bash
+python -c "import torch, torch_geometric; print(torch.__version__)"
+```
+
+**Q3：注入数据后告警数一直是 0。**
+先确认是否点了「激活 AI 深度防御扫描」——注入只铺流量，告警必须由模型产出。
+若已扫描仍为 0，把 `SAGE_MIN_OUT_DEGREE` 调小（例如 3），或在「本地边缘日志」
+查看模型给出的逐设备恶意流占比。
+
+**Q4：端口 8001 被占用。**
+换端口启动：`python -m uvicorn app:app --port 8002`，
+注意 `verify_system.py` 里的 `BASE` 也要同步改。
+
+**Q5：Windows 控制台日志中文乱码。**
+只是终端代码页问题（`chcp 65001` 可切换），浏览器页面与接口返回均为 UTF-8，不受影响。
+
+---
+
+## 十、后续开发指引
+
+### 新增一个页面
+
+1. `static/index.html` 的 `.sidebar` 里加一个导航项：
+   `<li class="nav-item" data-target="view-xxx"><i class='bx bx-star'></i> 名称</li>`
+2. 在 `.main-content` 里加一个同 id 的视图：
+   `<div id="view-xxx" class="page-view"> ... </div>`
+3. 需要进入即拉数据时，在 `static/main.js` 顶部的 `.nav-item` 点击回调里加一个分支：
+   `else if (targetId === "view-xxx") { fetchXxx(); }`
+
+路由只靠 `data-target` ↔ `page-view` 的 id 对应，不需要框架。
+
+### 新增一个攻击场景
+
+1. `generate_attack_chains.py`：在 `if scenario == ...` 里用
+   `inject_chain(chain_name, steps, start_offset_min)` 描述步骤，
+   `steps` 每项是 `(attacker_ip, target_ip, attack_type, step_order, dst_port, proto)`；
+   同时把该场景的攻击者 IP 加进 `attackers` 集合（域自适应用它派生边标签）。
+2. `app.py` 的 `generate_data()` 里把场景名加进 `valid_scenarios`。
+3. `static/index.html` 的 `#scenarioSelect` 里加一个 `<option value="新场景">`。
+
+### 换 / 扩训练数据集
+
+把新的 `nodes.csv`（列：`ip,is_malicious`）和 `edges.csv`
+（列：`src_ip,dst_ip,src_port,dst_port,proto,duration,orig_bytes,resp_bytes,label`）
+放进 `iot_graph_data/` 覆盖原文件即可。
+`label` 里出现 `malicious` / `attack` 视为恶意，`benign` 或 `-` 视为正常。
+
+### 调模型
+
+`vm_main_remote.py` 顶部的 `EPOCHS / HIDDEN / EMB_DIM / SEED` 是超参入口。
+**注意**：改动 `build_node_features()` 或 `EDGE_FEATURE_NAMES` 时，
+训练侧与实时推理侧是同一个函数，改动会自动同步；
+但如果改了特征维度并想复用旧的 `analysis_result.json`，请直接删掉它重新跑，
+否则前端读到的仍是上一轮的指标。
+
+### 提交前须知
+
+`iot_security.db`、`analysis_result.json`、`iot_graph_data/mock/*.csv` 都是运行期产物，
+`.gitignore` 已排除。提交前执行 `git status` 确认这几项没有出现在待提交列表里。
+
+---
+
+## 十一、致谢
+
+- 数据集：[IoT-23](https://www.stratosphereips.org/datasets-iot23)（Stratosphere Laboratory, CTU）
+- 前端视觉：Chart.js、vis-network、Boxicons

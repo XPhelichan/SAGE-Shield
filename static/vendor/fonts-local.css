@@ -1,0 +1,68 @@
+/* ============================================================
+   本地字体定义
+   原来 index.html 通过 fonts.googleapis.com 加载 Orbitron 与
+   Noto Sans SC。Google Fonts 会把 Noto Sans SC 拆成上百个子集文件，
+   在网络受限时会拖住 window.onload，导致页面一直停在
+   「系统初始化连接中」。
+
+   这里改为本地引用：
+   · Orbitron 三个字重用于数字与大标题（.woff2，各约 6 KB）
+   · 中文正文交给系统字体（微软雅黑 / 苹方 / 思源黑体），
+     视觉差异很小，但不再依赖任何外网请求
+   ============================================================ */
+
+@font-face {
+    font-family: 'Orbitron';
+    font-style: normal;
+    font-weight: 400;
+    font-display: swap;
+    src: url('/static/fonts/orbitron-400.woff2') format('woff2');
+}
+
+@font-face {
+    font-family: 'Orbitron';
+    font-style: normal;
+    font-weight: 700;
+    font-display: swap;
+    src: url('/static/fonts/orbitron-700.woff2') format('woff2');
+}
+
+@font-face {
+    font-family: 'Orbitron';
+    font-style: normal;
+    font-weight: 900;
+    font-display: swap;
+    src: url('/static/fonts/orbitron-900.woff2') format('woff2');
+}
+
+/* 中文回退栈：优先系统自带，避免依赖 Noto Sans SC 的在线子集 */
+:root {
+    --font-cn: 'Noto Sans SC', 'Microsoft YaHei', 'PingFang SC',
+               'Source Han Sans SC', 'Hiragino Sans GB', sans-serif;
+}
+
+body,
+.nav li,
+.cyber-btn,
+.cyber-heading,
+.badge,
+.stat-info p,
+.card,
+.threats-table td,
+.threats-table th,
+.node-title,
+.node-action,
+h1, h2, h3, h4, p, span, td, th, li, button, select {
+    font-family: var(--font-cn);
+}
+
+/* 数字与英文标识仍用 Orbitron */
+.logo h2,
+.glow-text-cyan, .glow-text-green, .glow-text-red, .glow-text-purple,
+.stat-info h3,
+.node-ip,
+.metric-ring,
+.room3d-score .val,
+.chain-node .node-step {
+    font-family: 'Orbitron', var(--font-cn);
+}

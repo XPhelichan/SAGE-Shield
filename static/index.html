@@ -1,0 +1,339 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>智能家居 IoT 安全防御态势感知中心</title>
+    <!-- 全部前端资源本地化：断网也能正常演示 -->
+    <link rel="stylesheet" href="/static/vendor/fonts-local.css">
+    <link rel="stylesheet" href="/static/vendor/boxicons.min.css">
+    <link rel="stylesheet" href="/static/style.css?v=7.1">
+    <link rel="stylesheet" href="/static/room3d.css?v=1.1">
+    <script src="/static/vendor/chart.umd.js"></script>
+    <script type="text/javascript" src="/static/vendor/vis-network.min.js"></script>
+    <style>
+        /* Embed Mid-Term Enhancements directly to bypass cache */
+        .defense-stats-row { display: flex; gap: 20px; align-items: center; justify-content: space-around; background: rgba(0, 243, 255, 0.05); padding: 15px; border-radius: 8px; border: 1px dashed var(--cyan); margin-bottom: 20px; }
+        .d-stat { display: flex; flex-direction: column; align-items: center; text-align: center; }
+        .d-stat h4 { color: var(--text-sec); font-size: 0.85rem; text-transform: uppercase; margin-bottom: 5px; font-weight: 700;}
+        .d-stat .val { color: var(--cyan); font-size: 1.5rem; font-weight: 900; font-family: 'Orbitron'; text-shadow: 0 0 10px var(--cyan); }
+
+        .ai-metrics-row { display: flex; gap: 15px; margin-bottom: 20px; width: 100%; }
+        .metric-card { flex: 1; display:flex; flex-direction: column; align-items: center; padding: 25px 10px; border-radius: 8px; border: 1px solid rgba(181, 23, 255, 0.3); background: rgba(181, 23, 255, 0.05); transition: 0.3s; box-shadow: inset 0 0 15px rgba(181, 23, 255, 0.1); }
+        .metric-card:hover { transform: translateY(-5px); box-shadow: inset 0 0 25px rgba(181, 23, 255, 0.3); border-color: var(--purple); }
+        .metric-ring { border: 4px solid var(--purple); width: 90px; height: 90px; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-size: 1.4rem; font-weight: 900; font-family: 'Orbitron'; color: #fff; margin-bottom: 15px; text-shadow: 0 0 10px var(--purple); box-shadow: 0 0 20px rgba(181, 23, 255, 0.5); background: rgba(0,0,0,0.5);}
+        .metric-card span { font-size: 0.85rem; color: var(--text-sec); letter-spacing: 1px; text-transform: uppercase; font-weight: 700;}
+
+        .node-inspector { position: absolute; right: -360px; top: 20px; width: 340px; background: rgba(6, 17, 33, 0.95); backdrop-filter: blur(10px); border: 1px solid var(--cyan); border-radius: 8px; padding: 20px; transition: 0.5s cubic-bezier(0.175, 0.885, 0.32, 1.275); box-shadow: -10px 0 30px rgba(0,0,0,0.6); z-index: 10; font-size: 0.9rem;}
+        .node-inspector.open { right: 20px; }
+        .inspector-header { display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid rgba(0, 243, 255, 0.3); padding-bottom: 10px; margin-bottom: 15px; color: var(--cyan); font-weight: 700;}
+        .inspector-header .close-btn { cursor: pointer; color: var(--red); font-size: 1.4rem; transition: 0.2s;}
+        .inspector-header .close-btn:hover { text-shadow: 0 0 10px var(--red); transform: scale(1.2);}
+        .node-prop-row { display: flex; justify-content: space-between; margin-bottom: 10px; border-bottom: 1px dashed rgba(255,255,255,0.1); padding-bottom: 5px; }
+        .node-prop-row .label { color: var(--text-sec); font-weight: 700; }
+        .node-prop-row .val { color: #fff; font-family: monospace; font-weight: 900;}
+    </style>
+</head>
+<body>
+    <div class="cyber-grid"></div>
+    <div class="sidebar glass">
+        <div class="logo">
+            <i class='bx bx-shield-quarter bx-burst'></i>
+            <h2>HomeSAGE</h2>
+        </div>
+        <ul class="nav">
+            <li class="nav-item active" data-target="view-dashboard"><i class='bx bxs-dashboard'></i> 总览指挥舱</li>
+            <li class="nav-item" data-target="view-topology"><i class='bx bx-network-chart'></i> 拓扑连通链路</li>
+            <li class="nav-item" data-target="view-threats"><i class='bx bx-radar'></i> 活跃威胁捕获</li>
+            <li class="nav-item" data-target="view-model"><i class='bx bx-brain'></i> GraphSAGE 引擎</li>
+            <li class="nav-item" data-target="view-dataset"><i class='bx bx-server'></i> SQL 数据集观测</li>
+            <li class="nav-item" data-target="view-logs"><i class='bx bx-data'></i> 本地边缘日志</li>
+            <li class="nav-item" data-target="view-room3d"><i class='bx bx-home-heart'></i> 智慧家居全息舱</li>
+        </ul>
+        
+        <!-- Interactive Scenario Panel -->
+        <div class="glass" style="margin-top: auto; padding: 15px; border-color: var(--cyan); background: rgba(0,243,255,0.05);">
+            <h4 style="color:var(--cyan); margin-bottom: 15px; font-size:0.9rem; letter-spacing:1px;"><i class='bx bx-target-lock bx-burst'></i> 靶场兵棋推演控制台</h4>
+            <select id="scenarioSelect" style="width: 100%; padding: 10px; margin-bottom: 12px; background: #030a16; color: var(--text-primary); border: 1px solid var(--cyan); border-radius: 6px; font-family: 'Orbitron', 'Noto Sans SC'; outline: none;">
+                <option value="mirai">1. APT Mirai 僵尸网络</option>
+                <option value="ransomware">2. LockBit 勒索传播</option>
+                <option value="exfiltration">3. DNS 隐蔽发包泄露</option>
+                <option value="darpa">4. DARPA TC 溯源图迁移</option>
+            </select>
+            <button id="loadScenarioBtn" class="cyber-btn" style="width: 100%; padding: 12px 10px; font-size: 0.85rem; padding-left:0; padding-right:0; margin-bottom: 12px; border-style: dashed;"><i class='bx bx-cloud-download'></i> 注入上述专属数据集</button>
+            <button id="triggerAnalysisBtn" class="cyber-btn" style="width: 100%; padding: 12px 10px; font-size: 0.85rem; padding-left:0; padding-right:0; background: rgba(0,243,255,0.1);"><i class='bx bx-scan'></i> 激活 AI 深度防御扫描</button>
+        </div>
+    </div>
+
+    <div class="main-content">
+        <header>
+            <div class="title-glow">
+                <h1>智能家居 IoT 安全防御态势感知平台</h1>
+                <p>实时边缘网络流监控 与 GNN 零日异常截断系统</p>
+            </div>
+            <div class="status-indicator">
+                <span id="systemStatusBadge" class="badge">系统初始化连接中...</span>
+            </div>
+        </header>
+
+        <!-- VIEW 1: DASHBOARD -->
+        <div id="view-dashboard" class="page-view active-view">
+            <div class="cards">
+                <div class="stat-card glass">
+                    <div class="icon-bg bg-cyan"><i class='bx bx-laptop'></i></div>
+                    <div class="stat-info"><h3 id="totalNodes" class="glow-text-cyan">0</h3><p>全局探测节点数</p></div>
+                </div>
+                <div class="stat-card glass">
+                    <div class="icon-bg bg-green"><i class='bx bx-check-shield'></i></div>
+                    <div class="stat-info"><h3 id="protectedNodes" class="glow-text-green">0</h3><p>受保护健康资产</p></div>
+                </div>
+                <div class="stat-card glass alert-card">
+                    <div class="icon-bg bg-red"><i class='bx bx-bug bx-tada'></i></div>
+                    <div class="stat-info"><h3 id="maliciousNodes" class="glow-text-red">0</h3><p>猎杀恶意僵尸网络</p></div>
+                </div>
+                <div class="stat-card glass">
+                    <div class="icon-bg bg-purple"><i class='bx bx-transfer-alt'></i></div>
+                    <div class="stat-info"><h3 id="totalTraffic" class="glow-text-purple">0</h3><p>已嗅探连接边数</p></div>
+                </div>
+            </div>
+
+            <div class="charts-row">
+                <div class="chart-container glass main-chart">
+                    <h3 class="cyber-heading"><i class='bx bx-pulse'></i> 实时并发网络流量时序图</h3>
+                    <div class="canvas-wrapper"><canvas id="trafficChart"></canvas></div>
+                </div>
+                <div class="chart-container glass side-chart">
+                    <h3 class="cyber-heading"><i class='bx bx-pie-chart-alt-2'></i> 局域网资产健康度评估</h3>
+                    <div class="canvas-wrapper"><canvas id="doughnutChart"></canvas></div>
+                </div>
+            </div>
+
+            <div class="threats-table glass">
+                <h3 class="cyber-heading radar-heading"><i class='bx bx-radar bx-spin'></i> 态势感知威胁面板：最新高危节点</h3>
+                <table>
+                    <thead>
+                        <tr>
+                            <th>告警溯源节点 (IP)</th>
+                            <th>发现时间戳</th>
+                            <th>GNN 判定置信度</th>
+                            <th>攻击行为签名分析</th>
+                            <th>神经决策指令 (Mitigation)</th>
+                        </tr>
+                    </thead>
+                    <tbody id="alertsTableBodyDashboard">
+                        <tr><td colspan="5" class="empty-state">网络状态良好，暂未发现横向移动或端口扫描威胁。</td></tr>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+
+        <!-- VIEW 2: TOPOLOGY -->
+        <div id="view-topology" class="page-view glass" style="flex-direction:column; padding: 25px;">
+            <h3 class="cyber-heading"><i class='bx bx-network-chart'></i> IoT 节点动态追踪连通图</h3>
+            <p style="color: var(--text-sec); margin-bottom: 15px;">实时映射物理网络中设备间的交互链路。红点表示被 GraphSAGE 标记的风险节点，黄框代表已被物理隔离的节点。</p>
+            <div id="network-canvas" style="height: 650px; width: 100%; border: 1px solid rgba(0,243,255,0.2); border-radius: 8px; background: rgba(0,0,0,0.3); position: relative; overflow: hidden;">
+                <!-- Inspector Sidebar inside canvas container -->
+                <div id="nodeInspector" class="node-inspector">
+                    <div class="inspector-header">
+                        <span><i class='bx bx-microchip'></i> 节点深度嗅探探针</span>
+                        <i class='bx bx-x close-btn' onclick="document.getElementById('nodeInspector').classList.remove('open')"></i>
+                    </div>
+                    <div class="node-prop-row"><span class="label">节点 IP</span><span class="val" id="insp-ip">--</span></div>
+                    <div class="node-prop-row"><span class="label">资产特征</span><span class="val" id="insp-type" style="color:var(--cyan);">--</span></div>
+                    <div class="node-prop-row"><span class="label">安全状态</span><span class="val" id="insp-status">--</span></div>
+                    <div class="node-prop-row"><span class="label">收/发 包吞吐</span><span class="val" id="insp-bytes">--</span></div>
+                    <div class="node-prop-row"><span class="label">连接频次 (Edges)</span><span class="val" id="insp-conns">--</span></div>
+                </div>
+            </div>
+        </div>
+
+        <!-- VIEW 3: THREATS ANALYTICS (ATTACK CHAINS) -->
+        <div id="view-threats" class="page-view">
+            <!-- Defense Summary Stats -->
+            <div class="defense-stats-row">
+                <div class="d-stat"><h4><i class='bx bx-shield-quarter'></i> 物理微隔离拦截覆盖率</h4><span class="val" id="def-intercept-rate">0.00%</span></div>
+                <div class="d-stat"><h4><i class='bx bx-timer'></i> 自动化防御平均纳秒延迟 (Simulated)</h4><span class="val" id="def-avg-latency">0.0s</span></div>
+            </div>
+
+            <div class="glass" style="padding: 25px; margin-bottom: 20px; border-top: 2px solid var(--purple);">
+                <h3 class="cyber-heading glow-text-purple"><i class='bx bx-git-commit'></i> APT 全息攻击链溯源轨迹 (Kill Chain)</h3>
+                <p style="color: var(--text-sec); margin-bottom: 25px;">逆向解析出的物联网横向移动与渗透步骤序列图。由后端基于隐蔽扫描流组装得出。</p>
+                <div id="killChainContainer" class="kill-chain-container">
+                    <div class="empty-state">引擎正在重构攻击链路拓扑...</div>
+                </div>
+            </div>
+
+            <div class="charts-row" style="margin-bottom: 20px;">
+                <div class="chart-container glass" style="flex: 1;">
+                    <h3 class="cyber-heading radar-heading"><i class='bx bxs-error-alt'></i> 拦截威胁类型深度画像</h3>
+                    <div class="canvas-wrapper"><canvas id="threatTypesChart"></canvas></div>
+                </div>
+            </div>
+            
+            <div class="threats-table glass">
+                <h3 class="cyber-heading radar-heading"><i class='bx bx-history'></i> 完整威胁追踪溯源记录表</h3>
+                <table>
+                    <thead>
+                        <tr>
+                            <th>告警溯源节点 (IP)</th>
+                            <th>发现时间戳</th>
+                            <th>GNN 判定置信度</th>
+                            <th>攻击行为签名分析</th>
+                            <th>神经决策指令 (Mitigation)</th>
+                        </tr>
+                    </thead>
+                    <tbody id="alertsTableBodyThreats">
+                        <tr><td colspan="5" class="empty-state">雷达静默，无历史攻击记录。</td></tr>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+
+        <!-- VIEW 4: MACHINE LEARNING ENGINE TERMINAL -->
+        <div id="view-model" class="page-view" style="flex-grow:1; flex-direction:column;">
+            <div class="glass" style="flex-grow:1; padding: 25px; display:flex; flex-direction:column;">
+                <h3 class="cyber-heading glow-text-purple"><i class='bx bxl-python'></i> PyTorch AI 推理引擎物理层</h3>
+                <p style="color: var(--text-sec); margin-bottom: 15px;">展示底层虚拟机环境拉起 GraphSAGE 模型执行计算图（Epochs）、梯度下降及精度研判的原始标准输出缓冲日志。</p>
+                
+                <div class="ai-metrics-row" style="display: flex; gap: 20px; margin-bottom: 25px; width: 100%; justify-content: space-around; background: rgba(0,0,0,0.3); padding: 20px; border-radius: 12px; border: 1px solid rgba(181, 23, 255, 0.4); box-shadow: inset 0 0 20px rgba(181,23,255,0.1);">
+                    <div class="metric-card" style="flex:1; display:flex; flex-direction:column; align-items:center; padding:15px; border-radius:8px; background:linear-gradient(180deg, rgba(181,23,255,0.1) 0%, rgba(0,0,0,0) 100%);">
+                        <div class="metric-ring" id="met-acc" style="width:100px; height:100px; border-radius:50%; display:flex; align-items:center; justify-content:center; border:5px solid var(--purple); font-size:1.6rem; font-weight:900; font-family:'Orbitron'; color:#fff; text-shadow:0 0 15px var(--cyan); box-shadow:0 0 25px rgba(181,23,255,0.6); background:rgba(0,0,0,0.7); margin-bottom:15px;">0.0%</div>
+                        <span style="font-size:0.9rem; color:var(--text-sec); font-weight:700; text-transform:uppercase; letter-spacing:1px;">Model Accuracy</span>
+                    </div>
+                    <div class="metric-card" style="flex:1; display:flex; flex-direction:column; align-items:center; padding:15px; border-radius:8px; background:linear-gradient(180deg, rgba(181,23,255,0.1) 0%, rgba(0,0,0,0) 100%);">
+                        <div class="metric-ring" id="met-pre" style="width:100px; height:100px; border-radius:50%; display:flex; align-items:center; justify-content:center; border:5px solid var(--purple); font-size:1.6rem; font-weight:900; font-family:'Orbitron'; color:#fff; text-shadow:0 0 15px var(--cyan); box-shadow:0 0 25px rgba(181,23,255,0.6); background:rgba(0,0,0,0.7); margin-bottom:15px;">0.0%</div>
+                        <span style="font-size:0.9rem; color:var(--text-sec); font-weight:700; text-transform:uppercase; letter-spacing:1px;">Precision</span>
+                    </div>
+                    <div class="metric-card" style="flex:1; display:flex; flex-direction:column; align-items:center; padding:15px; border-radius:8px; background:linear-gradient(180deg, rgba(181,23,255,0.1) 0%, rgba(0,0,0,0) 100%);">
+                        <div class="metric-ring" id="met-rec" style="width:100px; height:100px; border-radius:50%; display:flex; align-items:center; justify-content:center; border:5px solid var(--purple); font-size:1.6rem; font-weight:900; font-family:'Orbitron'; color:#fff; text-shadow:0 0 15px var(--cyan); box-shadow:0 0 25px rgba(181,23,255,0.6); background:rgba(0,0,0,0.7); margin-bottom:15px;">0.0%</div>
+                        <span style="font-size:0.9rem; color:var(--text-sec); font-weight:700; text-transform:uppercase; letter-spacing:1px;">Recall</span>
+                    </div>
+                    <div class="metric-card" style="flex:1; display:flex; flex-direction:column; align-items:center; padding:15px; border-radius:8px; background:linear-gradient(180deg, rgba(181,23,255,0.1) 0%, rgba(0,0,0,0) 100%);">
+                        <div class="metric-ring" id="met-f1" style="width:100px; height:100px; border-radius:50%; display:flex; align-items:center; justify-content:center; border:5px solid var(--purple); font-size:1.6rem; font-weight:900; font-family:'Orbitron'; color:#fff; text-shadow:0 0 15px var(--cyan); box-shadow:0 0 25px rgba(181,23,255,0.6); background:rgba(0,0,0,0.7); margin-bottom:15px;">0.0%</div>
+                        <span style="font-size:0.9rem; color:var(--text-sec); font-weight:700; text-transform:uppercase; letter-spacing:1px;">F1 Score</span>
+                    </div>
+                </div>
+
+                <div class="cyber-terminal" id="modelTerminal" style="flex-grow:1; overflow-y:auto; border: 1px solid rgba(0,243,255,0.3); box-shadow: inset 0 0 20px rgba(0,0,0,0.8); background: #050a11;">
+[系统初始化]
+Waiting for Deep Graph Convolutional execution triggers...
+No active AI processes currently hooked.
+
+> 请点击左下角 【激活全息深度扫描】 开始拉起 PyTorch 训练与推测图模型。
+                </div>
+            </div>
+        </div>
+
+        <!-- VIEW 5: EDGE PCAP LOGS -->
+        <div id="view-logs" class="page-view" style="flex-grow:1; flex-direction:column;">
+            <div class="threats-table glass" style="flex-grow:1; display:flex; flex-direction:column; padding: 25px;">
+                <h3 class="cyber-heading radar-heading" style="color:var(--cyan); text-shadow:0 0 10px var(--cyan);"><i class='bx bx-server'></i> 离散终端网关：底层 PCAP 流量审计记录</h3>
+                <p style="color: var(--text-sec); margin-bottom: 15px;">原始数据流展示：展示当前家居路由器/网关记录的未经过滤的双向会话流（Connections）。</p>
+                <div style="flex-grow: 1; overflow-y: auto; max-height: calc(100vh - 220px); border: 1px solid rgba(0, 243, 255, 0.2); border-radius: 8px; background: rgba(0,0,0,0.4);">
+                    <table style="width: 100%; border-collapse: collapse;">
+                        <thead style="position: sticky; top: 0; background: var(--bg-color); z-index: 10;">
+                            <tr>
+                                <th style="padding: 15px;">会话时间</th>
+                                <th style="padding: 15px;">源节点 (Src)</th>
+                                <th style="padding: 15px;">目的节点 (Dst)</th>
+                                <th style="padding: 15px;">协议</th>
+                                <th style="padding: 15px;">载荷通量 (Tx/Rx)</th>
+                                <th style="padding: 15px;">持续时长</th>
+                            </tr>
+                        </thead>
+                        <tbody id="edgeLogsBody">
+                            <tr><td colspan="6" class="empty-state">初始化接收序列中...</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+
+        <!-- VIEW 6: SQL DATASET VIEWER -->
+        <div id="view-dataset" class="page-view glass" style="flex-direction:column; padding: 25px;">
+            <h3 class="cyber-heading"><i class='bx bx-server'></i> 底层 SQLite 数据集视图 (SQL Viewer)</h3>
+            <p style="color: var(--text-sec); margin-bottom: 15px;">直接观测当前注入的仿真推演数据全貌。本地物理备份(CSV)已自动持久化存储至 <code>iot_graph_data/mock/</code> 目录中。</p>
+            
+            <div style="display:flex; gap:10px; margin-bottom: 20px;">
+                <button class="cyber-btn" onclick="loadDataset('DeviceNode')" style="padding: 10px 15px;"><i class='bx bx-sitemap'></i> DeviceNode (节点画像)</button>
+                <button class="cyber-btn" onclick="loadDataset('TrafficLog')" style="padding: 10px 15px;"><i class='bx bx-transfer'></i> TrafficLog (流量特征)</button>
+                <button class="cyber-btn" onclick="loadDataset('AttackChain')" style="padding: 10px 15px;"><i class='bx bx-git-commit'></i> AttackChain (攻击链路)</button>
+                <button class="cyber-btn" onclick="loadDataset('ThreatAlert')" style="padding: 10px 15px;"><i class='bx bx-error-alt'></i> ThreatAlert (告警阻断)</button>
+            </div>
+
+            <div class="threats-table" style="flex-grow:1; overflow-y:auto; border-top: 2px solid var(--purple); background: rgba(0,0,0,0.3); border-radius: 8px;">
+                <table style="width: 100%; border-collapse: collapse; color: var(--text-primary); text-align: left; font-size: 0.9rem;">
+                    <thead id="datasetHead" style="background: rgba(181, 23, 255, 0.1); text-transform: uppercase;">
+                        <tr><th style="padding:15px;" class="empty-state">↑ 请在上方选择需要查询映射的 SQL 表 ↑</th></tr>
+                    </thead>
+                    <tbody id="datasetBody">
+                    </tbody>
+                </table>
+            </div>
+        </div>
+
+        <!-- VIEW 7: 3D SMART HOME ROOM -->
+        <div id="view-room3d" class="page-view" style="flex-direction:column; padding: 0 0 20px 0;">
+            <div class="room3d-header glass" style="padding: 20px 25px; border-radius: 12px; margin-bottom: 18px; border-top: 2px solid var(--cyan);">
+                <div>
+                    <h3><i class='bx bx-home-heart'></i> 智慧家居 IoT 节点 · 立体全息安全态势舱</h3>
+                    <p>实时渲染家居环境中的 IoT 设备分布与安全状态。绿色 = 安全正常，红色 = 已被攻击入侵。点击设备节点查看详情。</p>
+                </div>
+                <div style="display:flex; gap:10px; align-items:center; flex-shrink:0;">
+                    <div id="room3d-sys-status" class="badge secure" style="font-size:0.8rem; white-space:nowrap;">家居网络：安全巡航中</div>
+                    <button class="cyber-btn" id="room3d-refresh-btn" style="padding:10px 16px; font-size:0.8rem; white-space:nowrap;" onclick="syncDevicesWithBackend()">
+                        <i class='bx bx-refresh'></i> 刷新态势
+                    </button>
+                </div>
+            </div>
+
+            <!-- 3D Room container -->
+            <div class="room3d-main glass" style="padding: 0; overflow: hidden; border-radius: 12px; position: relative; border: 1px solid rgba(0, 243, 255, 0.2);">
+                <!-- Scan line overlay -->
+                <div class="room3d-scan-bar"></div>
+                <!-- Corner decorators -->
+                <div class="room3d-corner tl"></div>
+                <div class="room3d-corner tr"></div>
+                <div class="room3d-corner bl"></div>
+                <div class="room3d-corner br"></div>
+                <div id="room3d-container"></div>
+            </div>
+
+            <!-- Stats row -->
+            <div class="room3d-stats-row">
+                <div class="room3d-stat-card">
+                    <div class="room3d-stat-icon bg-cyan"><i class='bx bx-home'></i></div>
+                    <div class="room3d-stat-info">
+                        <div class="val glow-text-cyan" id="r3d-total-devices">10</div>
+                        <div class="lbl">已接入 IoT 设备</div>
+                    </div>
+                </div>
+                <div class="room3d-stat-card">
+                    <div class="room3d-stat-icon bg-green"><i class='bx bx-check-shield'></i></div>
+                    <div class="room3d-stat-info">
+                        <div class="val glow-text-green" id="r3d-safe-devices">10</div>
+                        <div class="lbl">安全设备数量</div>
+                    </div>
+                </div>
+                <div class="room3d-stat-card">
+                    <div class="room3d-stat-icon bg-red"><i class='bx bx-error-circle'></i></div>
+                    <div class="room3d-stat-info">
+                        <div class="val glow-text-red" id="r3d-danger-devices">0</div>
+                        <div class="lbl">高危告警设备</div>
+                    </div>
+                </div>
+                <div class="room3d-stat-card">
+                    <div class="room3d-stat-icon bg-purple"><i class='bx bx-signal-5'></i></div>
+                    <div class="room3d-stat-info">
+                        <div class="val glow-text-purple" id="r3d-active-flows">0</div>
+                        <div class="lbl">活跃数据流</div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+    </div>
+    <script src="/static/main.js?v=7.2"></script>
+    <script src="/static/room3d.js?v=1.2"></script>
+</body>
+</html>

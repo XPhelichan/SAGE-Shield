@@ -1,0 +1,27 @@
+# ── Python ──────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*.so
+.venv/
+venv/
+env/
+*.egg-info/
+
+# ── 运行时产物（首次启动/每次分析后自动生成，不入库）────────
+iot_security.db
+iot_security.db-journal
+iot_security.db-wal
+iot_security.db-shm
+analysis_result.json
+*.log
+
+# 场景生成器导出的 CSV 镜像：每次「注入数据集」都会整体重写，
+# 提交进来会让工作区一直是 dirty 状态。目录本身用 .gitkeep 保留。
+iot_graph_data/mock/*.csv
+
+# ── IDE / 系统 ──────────────────────────────────────────
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db
