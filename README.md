@@ -305,7 +305,109 @@ python -c "import torch, torch_geometric; print(torch.__version__)"
 
 ---
 
-## 十一、致谢
+## 十一、如何上传改动（日常协作）
+
+### 0. 第一次使用前：配置身份
+
+提交会记录作者信息，第一次克隆后先设一次（改成你自己的名字和邮箱）：
+
+```bash
+git config --global user.name  "你的名字"
+git config --global user.email "你的邮箱"
+```
+
+### 1. 拿到仓库权限
+
+仓库归属者需要在 GitHub 页面 **Settings → Collaborators → Add people** 里邀请你，
+你接受邀请后即可直接 push。如果不想加协作者，就 Fork 一份到自己账号，
+改完发起 Pull Request 让仓库归属者合并。
+
+### 2. 日常流程：拉取 → 修改 → 提交 → 推送
+
+```bash
+# ① 每次动手前先同步，避免在旧代码上改出冲突
+git pull --rebase origin main
+
+# ② 改代码 / 加功能，然后看看改了哪些文件
+git status
+git diff
+
+# ③ 提交（只提交需要入库的文件）
+git add app.py static/main.js
+git commit -m "feat: 新增设备流量趋势视图"
+
+# ④ 推送
+git push origin main
+```
+
+第一次 push 会弹出 GitHub 登录窗口（Git Credential Manager），登录一次之后
+凭据会存进 Windows 凭据管理器，后续不用再输。
+
+### 3. 推荐的分支做法（多人同时改）
+
+直接改 `main` 只在一个人开发时省事，多人并行建议一人一个分支：
+
+```bash
+git switch -c feature/room3d-heatmap      # 从 main 拉新分支
+# ... 改代码 ...
+git add -A
+git commit -m "feat: 3D 全舱增加设备热力图"
+git push -u origin feature/room3d-heatmap
+```
+
+推送后到 GitHub 上发起 Pull Request，由仓库归属者 review 合并；
+合并完成后再 `git switch main && git pull --rebase` 同步回本地。
+
+### 4. 提交信息写法
+
+统一用「类型: 内容」的格式，方便回溯：
+
+| 前缀 | 用途 |
+|------|------|
+| `feat:` | 新功能、新场景、新页面 |
+| `fix:` | 修 bug |
+| `docs:` | 只改 README / 注释 |
+| `refactor:` | 不改行为的重构 |
+| `chore:` | 依赖、配置、忽略规则 |
+
+### 5. 这些不要提交
+
+`.gitignore` 已经排除了：`iot_security.db`、`analysis_result.json`、
+`iot_graph_data/mock/*.csv`、`__pycache__/`、`.venv/`、`.idea/`。
+
+除此之外还要注意：
+
+- **不要 `git add -A` 后不检查就提交**——先 `git status` 看一眼，
+  确认待提交列表里没有数据库、日志、虚拟环境。
+- **不要把演示视频、PPT、数据集压缩包塞进仓库**。GitHub 单文件超过 100 MB 会直接拒绝，
+  仓库也会被撑得很慢；这类材料放网盘，或在 GitHub 的 **Releases** 页面挂附件。
+- **数据集的 CSV 不要整份替换提交**，如果只是抽样几行做测试，改完记得还原。
+
+### 6. 出了冲突怎么办
+
+`git pull --rebase` 提示 conflict 时，Git 会在冲突文件里标出 `<<<<<<<` 段落：
+
+```bash
+# 手动编辑文件解决冲突，然后
+git add 冲突的文件
+git rebase --continue
+
+# 如果搞乱了想放弃这次 rebase
+git rebase --abort
+```
+
+### 7. 常用回退操作
+
+```bash
+git log --oneline                 # 看历史
+git restore 文件名                 # 丢弃某个文件未提交的改动
+git reset --soft HEAD~1           # 撤销上一次提交，改动保留在工作区
+git revert <commit>               # 撤回远端已经推送过的某次提交（推荐，不破坏历史）
+```
+
+---
+
+## 十二、致谢
 
 - 数据集：[IoT-23](https://www.stratosphereips.org/datasets-iot23)（Stratosphere Laboratory, CTU）
 - 前端视觉：Chart.js、vis-network、Boxicons
