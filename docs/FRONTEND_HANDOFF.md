@@ -629,4 +629,27 @@ python -m pytest tests/test_v1.py -q
 
 ---
 
+## 9. 已知前端待办（后端联调确认）
+
+### 9.1 集体模式 `admin_approval` 策略下隐藏“取消倒计时”
+
+- **场景**：`home.mode === "managed"` 且 `home.medium_risk_policy === "admin_approval"`。
+- **现象**：普通成员（`member`）在设备列表仍会看到“取消倒计时”按钮；点击后后端按策略返回 `403`：
+  `当前集体模式策略要求管理员处理隔离审批`。
+- **期望**：
+  - 当前用户不是家庭 `owner/admin`（也不是 `platform_admin`）时，隐藏或禁用“取消倒计时”按钮；
+  - 可显示“待管理员处理”提示；
+  - 管理员仍可取消倒计时或审批；
+  - “立即隔离”按钮可保留（后端允许成员确认隔离）。
+- **涉及位置**：`feature/frontend-v1-admin` 分支 `static/admin_v1.js` → `renderDevices()` 的 `pending_isolation` 分支。
+- **后端说明**：后端策略保持不变，属于预期权限控制。
+
+### 9.2 中危隔离审批撤回语义（后端已处理）
+
+- 中危自动生成的 `isolation_approve` 审批单，`applicant_id` 为家庭 owner。
+- 后端已修复：撤回该审批单时同步取消 `pending_countdown` 隔离记录、恢复设备 `protection_status`，并写审计与通知（`feature/backend-model` commit `2d8a143`）。
+- 前端无需额外改动；如后续隐藏该类型审批单的“撤回”按钮，也不会影响后端逻辑。
+
+---
+
 如有接口字段调整，以 `http://127.0.0.1:8001/docs` 的 OpenAPI 实时定义为准，并同步更新本文件。
