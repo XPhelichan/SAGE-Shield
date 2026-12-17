@@ -1,9 +1,13 @@
 from fastapi import FastAPI, Depends, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import HTMLResponse
 from sqlalchemy.orm import Session
 from sqlalchemy import func
 import database
+import api_v1
+import services
+from contextlib import asynccontextmanager
 from pydantic import BaseModel
 import datetime
 import json
@@ -27,7 +31,25 @@ _analysis_lock = threading.Lock()
 ALERT_PROB_THRESHOLD = float(os.environ.get("SAGE_PROB_THRESHOLD", "0.5"))
 ALERT_MIN_OUT_DEGREE = int(os.environ.get("SAGE_MIN_OUT_DEGREE", "5"))
 
-app = FastAPI(title="Smart Home IoT Security Dashboard")
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    services.start_scheduler()
+    try:
+        yield
+    finally:
+        services.stop_scheduler()
+
+
+app = FastAPI(title="Smart Home IoT Security Dashboard", lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+app.include_router(api_v1.router)
 
 # Ensure static folder exists
 os.makedirs(os.path.join(BASE_DIR, "static"), exist_ok=True)
