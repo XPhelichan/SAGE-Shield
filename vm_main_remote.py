@@ -71,7 +71,6 @@ EPOCHS = 120
 HIDDEN = 32
 EMB_DIM = 32
 SEED = 42
-RESULT_SCHEMA_VERSION = 1
 
 
 # ────────────────────────────────────────────────────────────────
@@ -519,9 +518,6 @@ def infer_live(model, norm_stats, db_path, epochs=40, lr=0.005):
     if nodes is None:
         return [], {"reason": "实时库为空（尚无入库流量）", "nodes": 0, "edges": 0}, None
 
-    # 域自适应微调阶段启用 Dropout，固定随机种子保证同一场景结果可复现
-    torch.manual_seed(SEED)
-    np.random.seed(SEED)
     (live_ips, x, edge_index, src, dst, e_feat,
      out_deg, in_deg, stats, y_edge, attackers) = derive_live_labels(nodes, edges, chains)
 
@@ -627,15 +623,12 @@ def main():
                         help="实时库路径，用于归纳式推理")
     parser.add_argument("--result-json", default="analysis_result.json",
                         help="机器可读结果输出路径")
-    parser.add_argument("--checkpoint", default=None,
-                        help="静态基准模型权重缓存路径（命中且训练集未变时直接加载，跳过重训）")
     parser.add_argument("--epochs", type=int, default=EPOCHS)
     args = parser.parse_args()
 
     EPOCHS = args.epochs
 
     payload = {
-        "schema_version": RESULT_SCHEMA_VERSION,
         "has_torch": HAS_TORCH,
         "torch_error": TORCH_IMPORT_ERROR,
         "trained": False,
@@ -678,55 +671,9 @@ def main():
             "label_source": stats["label_source"],
         }
 
-        def _file_sig(path):
-            st = os.stat(path)
-            return {"path": os.path.abspath(path), "size": st.st_size, "mtime": int(st.st_mtime)}
-
-        data_sig = {
-            "nodes": _file_sig(args.nodes),
-            "edges": _file_sig(args.edges),
-            "epochs": EPOCHS,
-            "hidden": HIDDEN,
-            "emb_dim": EMB_DIM,
-            "seed": SEED,
-            "node_in": int(x.shape[1]),
-            "edge_in": int(e_feat.shape[1]),
-        }
-
-        loaded_cache = False
-        if args.checkpoint and os.path.exists(args.checkpoint):
-            try:
-                ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
-                if ckpt.get("data_sig") == data_sig:
-                    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-                    model = HomeSAGEEdge(node_in=int(x.shape[1]), edge_in=int(e_feat.shape[1])).to(device)
-                    model.load_state_dict(ckpt["state_dict"])
-                    metrics = ckpt["metrics"]
-                    norm_stats = ckpt["norm_stats"]
-                    extra = ckpt["extra"]
-                    loaded_cache = True
-                    print(f"[*] Loaded cached IoT-23 baseline checkpoint: {args.checkpoint}", flush=True)
-            except Exception as cache_exc:
-                print(f"[!] Ignoring stale/unreadable checkpoint ({cache_exc}), retraining...", flush=True)
-
-        if not loaded_cache:
-            model, metrics, norm_stats, extra = train_and_evaluate(
-                x, edge_index, src, dst, e_feat, y_edge)
-            if args.checkpoint:
-                try:
-                    os.makedirs(os.path.dirname(os.path.abspath(args.checkpoint)), exist_ok=True)
-                    torch.save({
-                        "data_sig": data_sig,
-                        "state_dict": {k: v.detach().cpu() for k, v in model.state_dict().items()},
-                        "metrics": metrics,
-                        "norm_stats": {k: v.detach().cpu() for k, v in norm_stats.items()},
-                        "extra": extra,
-                    }, args.checkpoint)
-                except Exception as save_exc:
-                    print(f"[!] Failed to save checkpoint: {save_exc}", flush=True)
-
+        model, metrics, norm_stats, extra = train_and_evaluate(
+            x, edge_index, src, dst, e_feat, y_edge)
         payload["trained"] = True
-        payload["from_cache"] = loaded_cache
         payload["metrics"] = metrics
         payload["extra"] = extra
 
