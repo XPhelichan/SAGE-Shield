@@ -28,7 +28,7 @@ MODEL_CACHE_PATH = os.path.join(BASE_DIR, "model_cache.pt")
 _analysis_lock = threading.Lock()
 APP_STARTED_AT = time.time()
 
-ANALYSIS_RESULT_SCHEMA_VERSION = 1
+ANALYSIS_RESULT_SCHEMA_VERSION = 2
 RATE_LIMIT_PER_MINUTE = int(os.environ.get("SAGE_RATE_LIMIT_PER_MINUTE", "300"))
 RATE_LIMIT_WINDOW_SECONDS = float(os.environ.get("SAGE_RATE_LIMIT_WINDOW_SECONDS", "60"))
 BULK_TRAFFIC_MAX = int(os.environ.get("SAGE_BULK_TRAFFIC_MAX", "1000"))
@@ -454,8 +454,12 @@ def _run_analysis_impl(db: Session):
     live_metrics = live.get("metrics") or {}
     graph = payload.get("graph", {}) or {}
     metrics = payload.get("metrics")
+    extra = payload.get("extra", {}) or {}
 
-    current_chain = db.query(database.AttackChain).first()
+    current_chain = db.query(database.AttackChain).filter(
+        database.AttackChain.source == "ground_truth").first()
+    if current_chain is None:
+        current_chain = db.query(database.AttackChain).first()
     scenario_name = current_chain.chain_name if current_chain else None
     alert_type = (current_chain.attack_type if current_chain and
                   current_chain.attack_type else "GNN Anomaly")
@@ -498,7 +502,9 @@ def _run_analysis_impl(db: Session):
             continue
 
         device.is_malicious = True
-        desc = (f"GraphSAGE 判定：出边恶意流占比 {prob:.1%}，"
+        strong = int(item.get("strong_edges", 0))
+        desc = (f"GraphSAGE 判定：出边恶意证据强度 {prob:.1%}"
+                f"（实锤恶意流 {strong} 条），"
                 f"出向连接 {out_deg} 条，场景 {scenario_name or 'N/A'}")
         existing = existing_alerts.get(ip)
         if existing is not None:
@@ -523,6 +529,42 @@ def _run_analysis_impl(db: Session):
 
     db.commit()
 
+    # ── 模型推导的攻击链入库（M-11）────────────────────────────
+    # 与场景注入的 source=ground_truth 分开存：前者是"图上算出来的"，
+    # 后者是"脚本铺进去的评测对照"，混在一起就会变成自证。
+    inferred = (payload.get("chains") or [])
+    stored_chains = 0
+    try:
+        db.query(database.AttackChain).filter(
+            database.AttackChain.source == "inferred").delete(synchronize_session=False)
+        for chain in inferred:
+            base_ts = None
+            for step in chain.get("steps", []):
+                ts_value = step.get("timestamp")
+                when = now_utc
+                if isinstance(ts_value, (int, float)) and ts_value > 0:
+                    when = datetime.datetime.utcfromtimestamp(float(ts_value))
+                    if when.year < 2000:  # 场景生成器用的是"相对现在"的时间
+                        when = now_utc
+                base_ts = base_ts or when
+                db.add(database.AttackChain(
+                    chain_name=chain.get("chain_name"),
+                    step_order=int(step.get("step_order") or 0),
+                    attacker_ip=step.get("attacker_ip"),
+                    target_ip=step.get("target_ip"),
+                    attack_type=step.get("attack_type"),
+                    timestamp=when,
+                    source="inferred",
+                    confidence=step.get("prob"),
+                ))
+                stored_chains += 1
+        db.commit()
+    except Exception as chain_exc:  # 链入库失败不能影响告警主流程
+        db.rollback()
+        output_log += f"[!] 推导攻击链入库失败: {chain_exc}\n"
+        logger.warning("inferred_chain_store_failed", extra={
+            "event": "inferred_chain_store_failed", "error": str(chain_exc)})
+
     # ── 结果摘要写回日志面板 ─────────────────────────────────
     output_log += "\n" + "=" * 52 + "\n"
     output_log += "[*] ── HomeSAGE 检测结果 ──\n"
@@ -530,18 +572,32 @@ def _run_analysis_impl(db: Session):
     if graph:
         flow_total = graph.get("flow_total") or 0
         positives = graph.get("positives") or 0
-        output_log += (f"[*] 训练图: {graph.get('nodes')} 节点 / {graph.get('edges')} 边 / "
-                       f"{graph.get('feature_dim')} 维特征 / "
+        temporal_txt = "含时间特征" if graph.get("temporal_features") else "无时间特征(训练集缺 ts)"
+        output_log += (f"[*] 训练图({graph.get('graph_kind') or 'host 流量图'}): "
+                       f"{graph.get('nodes')} 节点 / {graph.get('edges')} 边 / "
+                       f"{graph.get('feature_dim')} 维节点特征 / {temporal_txt} / "
                        f"恶意流 {positives} : 正常流 {flow_total - positives}\n")
 
     if metrics:
         auc_txt = (f" | ROC-AUC: {metrics['roc_auc']:.4f}"
                    if metrics.get("roc_auc") is not None else "")
+        pr_txt = (f" | PR-AUC: {metrics['pr_auc']:.4f}"
+                  if metrics.get("pr_auc") is not None else "")
+        mcc_txt = (f" | MCC: {metrics['mcc']:.4f}"
+                   if metrics.get("mcc") is not None else "")
+        split_txt = ((extra or {}).get("split_strategy") or {}).get("strategy", "n/a")
         output_log += (
-            f"[+] 静态基准 (IoT-23) — Accuracy: {metrics['accuracy']:.4f} | "
+            f"[+] 静态基准 (IoT-23, {split_txt} 切分) — Accuracy: {metrics['accuracy']:.4f} | "
             f"Precision: {metrics['precision']:.4f} | Recall: {metrics['recall']:.4f} | "
-            f"F1: {metrics['f1']:.4f} | FPR: {metrics['fpr']:.4f}" + auc_txt + "\n"
+            f"F1: {metrics['f1']:.4f} | FPR: {metrics['fpr']:.4f}"
+            + auc_txt + pr_txt + mcc_txt + "\n"
         )
+        cm = metrics.get("confusion") or {}
+        if cm:
+            output_log += (f"    混淆矩阵 TP={cm.get('tp')} FP={cm.get('fp')} "
+                           f"TN={cm.get('tn')} FN={cm.get('fn')} | "
+                           f"早停轮次 {metrics.get('best_epoch')}/{metrics.get('epochs_run')}"
+                           f" (patience={metrics.get('patience')})\n")
     else:
         output_log += ("[!] 未取得模型指标（torch 不可用或训练失败），"
                        "前端保持上一轮数值。\n")
@@ -549,25 +605,35 @@ def _run_analysis_impl(db: Session):
     if live_metrics:
         output_log += (
             f"[*] 实时场景: {live_metrics.get('flows')} 条流 "
-            f"(恶意 {live_metrics.get('malicious_flows')} / "
+            f"(伪标签恶意 {live_metrics.get('malicious_flows')} / "
             f"正常 {live_metrics.get('benign_flows')}) | "
             f"域自适应微调: {'是' if live_metrics.get('fine_tuned') else '否'}\n"
         )
         if live_metrics.get("fine_tuned"):
             output_log += (
-                f"[+] 实时图留出集 ({live_metrics.get('test_flows')} 条流) — "
+                f"[!] 实时图留出集 ({live_metrics.get('test_flows')} 条流) 为"
+                f"「伪标签一致性」(非独立真值) — "
                 f"Accuracy: {live_metrics['accuracy']:.4f} | "
                 f"Precision: {live_metrics['precision']:.4f} | "
                 f"Recall: {live_metrics['recall']:.4f} | "
-                f"F1: {live_metrics['f1']:.4f}\n"
+                f"F1: {live_metrics['f1']:.4f} | "
+                f"MCC: {live_metrics.get('mcc', 0):.4f}\n"
             )
+        drift = live_metrics.get("drift") or {}
+        if drift:
+            output_log += (f"[*] 特征漂移（训练集分位越界比例）: "
+                           f"节点 {drift.get('node', 0):.2%} / 边 {drift.get('edge', 0):.2%}\n")
 
-    output_log += (f"[*] 告警判据: 恶意流占比 ≥ {ALERT_PROB_THRESHOLD:.2f} 且 "
+    if stored_chains:
+        output_log += (f"[+] 模型由图推导出 {len(inferred)} 条攻击链 / {stored_chains} 个步骤"
+                       f"（source=inferred，与注入链分开存）\n")
+
+    output_log += (f"[*] 告警判据: 出边恶意证据强度 ≥ {ALERT_PROB_THRESHOLD:.2f} 且 "
                    f"出向连接 ≥ {ALERT_MIN_OUT_DEGREE}\n")
     if flagged_rows:
         output_log += f"[+] 命中 {len(flagged_rows)} 台设备:\n"
         for ip, prob, out_deg in flagged_rows:
-            output_log += f"      {ip:<16} 恶意流占比 {prob:.1%}  出向连接 {out_deg}\n"
+            output_log += f"      {ip:<16} 证据强度 {prob:.1%}  出向连接 {out_deg}\n"
     else:
         output_log += "[+] 本轮无设备同时满足两个条件。\n"
     if cleared:
@@ -581,7 +647,9 @@ def _run_analysis_impl(db: Session):
         "from_cache": bool(payload.get("from_cache", False)),
         "model_output": output_log,
         "metrics": metrics,
+        "extra": extra,
         "live_metrics": live_metrics,
+        "inferred_chains": len(inferred),
         "thresholds": {"prob": ALERT_PROB_THRESHOLD,
                        "min_out_degree": ALERT_MIN_OUT_DEGREE},
     }
@@ -669,8 +737,14 @@ def get_threat_types(db: Session = Depends(get_db)):
 
 @app.get("/api/attack_chains")
 def get_attack_chains(db: Session = Depends(get_db)):
-    """Phase 2: Returns the structured lateral movement chains."""
-    chains = db.query(database.AttackChain).order_by(database.AttackChain.step_order.asc()).all()
+    """Phase 2: Returns the structured lateral movement chains.
+
+    source=ground_truth 是场景脚本注入的事实链（评测对照用）；
+    source=inferred 是模型由图分数 + 时间顺序推导出来的链（M-11）。
+    """
+    chains = db.query(database.AttackChain).order_by(
+        database.AttackChain.source.desc(),
+        database.AttackChain.step_order.asc()).all()
     result = []
     for c in chains:
         result.append({
@@ -679,7 +753,9 @@ def get_attack_chains(db: Session = Depends(get_db)):
             "attacker": c.attacker_ip,
             "target": c.target_ip,
             "type": c.attack_type,
-            "time": c.timestamp.strftime("%H:%M:%S")
+            "time": c.timestamp.strftime("%H:%M:%S"),
+            "source": getattr(c, "source", "ground_truth"),
+            "confidence": round(c.confidence, 4) if getattr(c, "confidence", None) else None,
         })
     return {"chains": result}
 

@@ -135,9 +135,12 @@ def generate_chains(scenario="mirai", seed=None):
             base_time += datetime.timedelta(seconds=rng.randint(10, 60))
 
             # ① 攻击链事实（供溯源图 / 横向移动展示）
+            # source=ground_truth 明确标记「这是场景脚本注入的事实」，
+            # 只能用于评测对照；模型自己推导的链走 source=inferred（M-11）。
             db.add(AttackChain(
                 chain_name=chain_name, step_order=step, attacker_ip=attacker,
-                target_ip=target, attack_type=attack_type, timestamp=base_time
+                target_ip=target, attack_type=attack_type, timestamp=base_time,
+                source="ground_truth",
             ))
 
             # ② 扫描突发：端口发散、零字节、亚秒时长

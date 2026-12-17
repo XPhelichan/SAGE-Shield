@@ -145,6 +145,10 @@ class AttackChain(Base):
     target_ip = Column(String)
     attack_type = Column(String)     # "Initial Access", "Lateral Movement", "C2"
     timestamp = Column(DateTime, default=datetime.datetime.utcnow)
+    # M-11：区分「场景脚本注入的事实」与「模型由图推算出的链」。
+    # ground_truth = 注入；inferred = 由边级概率 + 时间顺序推导，可被前端展示
+    source = Column(String, default="ground_truth", nullable=False, index=True)
+    confidence = Column(Float, nullable=True)
 
 
 # ── 产品领域模型（手机端 / 管理端 / 统一测试服务器）──────────────

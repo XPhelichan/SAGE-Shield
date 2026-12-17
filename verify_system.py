@@ -62,23 +62,30 @@ def main():
               f"from_cache={res.get('from_cache')} (耗时 {time.time() - t0:.1f}s)")
         if m:
             print(f"  IoT-23 基准   Acc={m['accuracy']:.4f}  P={m['precision']:.4f}  "
-                  f"R={m['recall']:.4f}  F1={m['f1']:.4f}  AUC={m['roc_auc']}")
+                  f"R={m['recall']:.4f}  F1={m['f1']:.4f}  AUC={m['roc_auc']}  "
+                  f"PR-AUC={m.get('pr_auc')}  MCC={m.get('mcc')}")
+            print(f"  切分策略      {((res.get('extra') or {}).get('split_strategy') or {}).get('strategy', 'n/a')}"
+                  f"  早停轮次={m.get('best_epoch')}/{m.get('epochs_run')}")
         if lm:
-            print(f"  实时场景      {lm.get('flows')} 流 / 恶意 {lm.get('malicious_flows')} / "
+            print(f"  实时场景      {lm.get('flows')} 流 / 伪标签恶意 {lm.get('malicious_flows')} / "
                   f"正常 {lm.get('benign_flows')}  fine_tuned={lm.get('fine_tuned')}")
-            if lm.get("fine_tuned"):
-                print(f"  实时留出集    Acc={lm['accuracy']:.4f}  P={lm['precision']:.4f}  "
+            if lm.get("fine_tuned") and "accuracy" in lm:
+                print(f"  实时留出集(伪标签一致性) Acc={lm['accuracy']:.4f}  P={lm['precision']:.4f}  "
                       f"R={lm['recall']:.4f}  F1={lm['f1']:.4f}")
-        print(f"  告警判据      prob>={th.get('prob')} 且 out_degree>={th.get('min_out_degree')}")
-        print(f"  新增告警 {found} 条 -> {flagged}")
+        print(f"  告警判据      evidence>={th.get('prob')} 且 out_degree>={th.get('min_out_degree')}")
+        print(f"  新增告警 {found} 条 -> {flagged}  推导链 {res.get('inferred_chains', 0)} 条")
 
         check(gen.get("status") == "success", f"{scenario}: 场景注入成功")
         check(after_gen == 0, f"{scenario}: 注入后初始告警数应为 0 (实际 {after_gen})")
         check(bool(m) and m.get("f1", 0) >= 0.90, f"{scenario}: IoT-23 基准 F1 >= 0.90 (实际 {m.get('f1')})")
+        check(bool(m) and m.get("pr_auc") is not None and m.get("mcc") is not None,
+              f"{scenario}: 指标含 PR-AUC 与 MCC (PR-AUC={m.get('pr_auc')}, MCC={m.get('mcc')})")
         check(set(flagged) == expected_ips,
               f"{scenario}: 命中集合匹配预期 {sorted(expected_ips)} (实际 {sorted(flagged)})")
         check(found == len(expected_ips),
               f"{scenario}: 新增告警数 == {len(expected_ips)} (实际 {found})")
+        check(res.get("inferred_chains", 0) >= 1,
+              f"{scenario}: 模型由图推导出攻击链 (实际 {res.get('inferred_chains', 0)} 条)")
 
         # 校验拓扑边端点均在节点集合中 (B-07)
         topo = call("/api/topology")
@@ -128,11 +135,11 @@ def main():
     hit_line = [l for l in out.splitlines() if "告警判据" in l or "命中" in l]
     for l in hit_line:
         print("  " + l.strip())
-    probs = [l.strip() for l in out.splitlines() if "恶意流占比" in l and "%" in l]
+    probs = [l.strip() for l in out.splitlines() if "证据强度" in l and "%" in l]
     for p in probs:
         print("  " + p)
     check(len(probs) == len(EXPECTED_ATTACKERS["mirai"]),
-          f"日志中输出了 {len(EXPECTED_ATTACKERS['mirai'])} 台命中设备的恶意流占比")
+          f"日志中输出了 {len(EXPECTED_ATTACKERS['mirai'])} 台命中设备的证据强度")
 
     print()
     print("=" * 74)
