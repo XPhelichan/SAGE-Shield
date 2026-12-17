@@ -17,3 +17,9 @@ torch-geometric>=2.4
 
 # ── 自检脚本 verify_system.py 与流量模拟器 mock_streamer.py ──
 requests>=2.31
+
+# ── /api/v1 业务后端：认证、测试 ─────────────────────────────
+pyjwt>=2.8
+bcrypt>=4.0
+pytest>=8.0
+httpx>=0.27

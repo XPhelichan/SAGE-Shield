@@ -13,6 +13,7 @@ iot_security.db-journal
 iot_security.db-wal
 iot_security.db-shm
 analysis_result.json
+model_cache.pt
 *.log
 
 # 场景生成器导出的 CSV 镜像：每次「注入数据集」都会整体重写，

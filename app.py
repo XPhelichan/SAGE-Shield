@@ -1,19 +1,26 @@
 from fastapi import FastAPI, Depends, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import HTMLResponse
 from sqlalchemy.orm import Session
 from sqlalchemy import func
 import database
+import api_v1
+import services
+from contextlib import asynccontextmanager
 from pydantic import BaseModel
 import datetime
 import json
 import os
 import subprocess
 import sys
+import threading
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DB_PATH = os.path.join(BASE_DIR, "iot_security.db")
+DB_PATH = database.DB_PATH
 RESULT_JSON = os.path.join(BASE_DIR, "analysis_result.json")
+MODEL_CACHE_PATH = os.path.join(BASE_DIR, "model_cache.pt")
+_analysis_lock = threading.Lock()
 
 # ── 告警判定策略 ───────────────────────────────────────────────
 # 一条告警必须同时满足两个条件，缺一不可：
@@ -24,7 +31,25 @@ RESULT_JSON = os.path.join(BASE_DIR, "analysis_result.json")
 ALERT_PROB_THRESHOLD = float(os.environ.get("SAGE_PROB_THRESHOLD", "0.5"))
 ALERT_MIN_OUT_DEGREE = int(os.environ.get("SAGE_MIN_OUT_DEGREE", "5"))
 
-app = FastAPI(title="Smart Home IoT Security Dashboard")
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    services.start_scheduler()
+    try:
+        yield
+    finally:
+        services.stop_scheduler()
+
+
+app = FastAPI(title="Smart Home IoT Security Dashboard", lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+app.include_router(api_v1.router)
 
 # Ensure static folder exists
 os.makedirs(os.path.join(BASE_DIR, "static"), exist_ok=True)
@@ -77,7 +102,10 @@ def receive_traffic(flow: TrafficFlow, db: Session = Depends(get_db)):
 def get_dashboard_stats(db: Session = Depends(get_db)):
     """Retrieves quick stats for the UI Dashboard."""
     total_nodes = db.query(database.DeviceNode).count()
-    malicious_nodes = db.query(database.DeviceNode).filter(database.DeviceNode.is_malicious == True).count()
+    malicious_nodes = db.query(database.DeviceNode).filter(
+        database.DeviceNode.is_malicious == True,
+        database.DeviceNode.is_quarantined == False,
+    ).count()
     total_traffic = db.query(database.TrafficLog).count()
     recent_alerts = db.query(database.ThreatAlert).order_by(database.ThreatAlert.timestamp.desc()).limit(10).all()
     
@@ -105,12 +133,22 @@ def get_dashboard_stats(db: Session = Depends(get_db)):
 def trigger_analysis(db: Session = Depends(get_db)):
     """执行一次真实的 GraphSAGE 训练 + 推理，并据此产生告警。
 
-    1. 拉起 vm_main_remote.py：在 IoT-23 溯源图上训练，输出真实测试指标
+    1. 拉起 vm_main_remote.py：在 IoT-23 溯源图上训练（命中缓存时直接加载），输出真实测试指标
     2. 用当前场景流量图做域自适应微调 + 归纳式推理，得到逐设备恶意概率
     3. 按「概率 ≥ 阈值 且 高活跃」判定告警并落库
 
     所有指标均来自子进程回传的 analysis_result.json，后端不再硬编码任何数字。
     """
+    if not _analysis_lock.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="AI analysis is already running, please wait.")
+
+    try:
+        return _run_analysis_impl(db)
+    finally:
+        _analysis_lock.release()
+
+
+def _run_analysis_impl(db: Session):
     script_path = os.path.join(BASE_DIR, "vm_main_remote.py")
     nodes_csv = os.path.join(BASE_DIR, "iot_graph_data", "nodes.csv")
     edges_csv = os.path.join(BASE_DIR, "iot_graph_data", "edges.csv")
@@ -136,7 +174,8 @@ def trigger_analysis(db: Session = Depends(get_db)):
         proc = subprocess.run(
             [sys.executable, script_path,
              "--nodes", nodes_csv, "--edges", edges_csv,
-             "--live-db", DB_PATH, "--result-json", RESULT_JSON],
+             "--live-db", DB_PATH, "--result-json", RESULT_JSON,
+             "--checkpoint", MODEL_CACHE_PATH],
             capture_output=True, text=True, timeout=300, env=env, cwd=BASE_DIR)
 
         output_log += proc.stdout or ""
@@ -167,9 +206,15 @@ def trigger_analysis(db: Session = Depends(get_db)):
 
     # ── 告警判定：模型概率 ≥ 阈值 且 高活跃 ────────────────────
     db_nodes = {d.ip_address: d for d in db.query(database.DeviceNode).all()}
+    existing_alerts = {}
+    for al in db.query(database.ThreatAlert).order_by(database.ThreatAlert.timestamp.desc()).all():
+        existing_alerts.setdefault(al.malicious_ip, al)
+
     added_alerts = 0
+    updated_alerts = 0
     flagged_rows = []
     cleared = 0
+    now_utc = datetime.datetime.utcnow()
 
     for item in live_nodes:
         ip = item.get("ip")
@@ -180,23 +225,44 @@ def trigger_analysis(db: Session = Depends(get_db)):
         hit = (prob >= ALERT_PROB_THRESHOLD) and (out_deg >= ALERT_MIN_OUT_DEGREE)
 
         if not hit:
-            # 之前被标过但本次模型未判定的设备恢复为正常（已隔离的不动）
-            if device and device.is_malicious and not device.is_quarantined:
-                device.is_malicious = False
-                cleared += 1
+            # 之前被标过但本次模型未判定的设备恢复为正常，并清理孤儿告警（已隔离的不动）
+            if device and not device.is_quarantined:
+                if device.is_malicious:
+                    device.is_malicious = False
+                    cleared += 1
+                if ip in existing_alerts:
+                    db.query(database.ThreatAlert).filter(
+                        database.ThreatAlert.malicious_ip == ip
+                    ).delete(synchronize_session=False)
+                    existing_alerts.pop(ip, None)
             continue
 
         flagged_rows.append((ip, prob, out_deg))
-        if device and not device.is_malicious and not device.is_quarantined:
-            device.is_malicious = True
-            db.add(database.ThreatAlert(
+        if not device or device.is_quarantined:
+            continue
+
+        device.is_malicious = True
+        desc = (f"GraphSAGE 判定：出边恶意流占比 {prob:.1%}，"
+                f"出向连接 {out_deg} 条，场景 {scenario_name or 'N/A'}")
+        existing = existing_alerts.get(ip)
+        if existing is not None:
+            existing.timestamp = now_utc
+            existing.confidence = prob
+            existing.alert_type = alert_type
+            existing.severity = "CRITICAL"
+            existing.description = desc
+            updated_alerts += 1
+        else:
+            new_alert = database.ThreatAlert(
+                timestamp=now_utc,
                 malicious_ip=ip,
                 confidence=prob,
                 alert_type=alert_type,
                 severity="CRITICAL",
-                description=(f"GraphSAGE 判定：出边恶意流占比 {prob:.1%}，"
-                             f"出向连接 {out_deg} 条，场景 {scenario_name or 'N/A'}")
-            ))
+                description=desc,
+            )
+            db.add(new_alert)
+            existing_alerts[ip] = new_alert
             added_alerts += 1
 
     db.commit()
@@ -255,6 +321,8 @@ def trigger_analysis(db: Session = Depends(get_db)):
     return {
         "status": "Analysis Completed",
         "threats_found": added_alerts,
+        "alerts_updated": updated_alerts,
+        "from_cache": bool(payload.get("from_cache", False)),
         "model_output": output_log,
         "metrics": metrics,
         "live_metrics": live_metrics,
@@ -268,7 +336,8 @@ def get_topology(db: Session = Depends(get_db)):
     nodes_db = db.query(database.DeviceNode).limit(150).all() # Limit to avoid clogging the browser
     nodes = []
     edges = []
-    
+    node_ids = set()
+
     for nd in nodes_db:
         if nd.is_quarantined:
             group = 'quarantined'
@@ -277,16 +346,25 @@ def get_topology(db: Session = Depends(get_db)):
         else:
             group = 'benign'
         nodes.append({"id": nd.ip_address, "label": nd.ip_address, "group": group})
-        
-    # Fetch recent edges
-    traffic = db.query(database.TrafficLog).filter(
-        # Don't show connections where the source was active but now quarantined (simulate isolation)
-        ~database.TrafficLog.src_ip.in_(db.query(database.DeviceNode.ip_address).filter(database.DeviceNode.is_quarantined == True))
-    ).order_by(database.TrafficLog.timestamp.desc()).limit(200).all()
-    
+        node_ids.add(nd.ip_address)
+
+    if not node_ids:
+        return {"nodes": nodes, "edges": edges}
+
+    quarantined_ips = {nd.ip_address for nd in nodes_db if nd.is_quarantined}
+
+    # Fetch recent edges whose endpoints both exist in the returned node set
+    traffic_q = db.query(database.TrafficLog).filter(
+        database.TrafficLog.src_ip.in_(node_ids),
+        database.TrafficLog.dst_ip.in_(node_ids),
+    )
+    if quarantined_ips:
+        traffic_q = traffic_q.filter(~database.TrafficLog.src_ip.in_(quarantined_ips))
+    traffic = traffic_q.order_by(database.TrafficLog.timestamp.desc()).limit(200).all()
+
     for tr in traffic:
         edges.append({"from": tr.src_ip, "to": tr.dst_ip, "label": tr.proto})
-    
+
     return {"nodes": nodes, "edges": edges}
 
 @app.get("/api/node_info/{ip}")
@@ -295,11 +373,21 @@ def get_node_info(ip: str, db: Session = Depends(get_db)):
     node = db.query(database.DeviceNode).filter(database.DeviceNode.ip_address == ip).first()
     if not node:
         return {"status": "error", "message": "Node not found"}
-        
-    out_traffic = db.query(func.sum(database.TrafficLog.orig_bytes)).filter(database.TrafficLog.src_ip == ip).scalar() or 0
-    in_traffic = db.query(func.sum(database.TrafficLog.orig_bytes)).filter(database.TrafficLog.dst_ip == ip).scalar() or 0
+
+    # 出向流量 = 作为源发出的 orig_bytes + 作为目的回复的 resp_bytes
+    # 入向流量 = 作为目的收到的 orig_bytes + 作为源收到的 resp_bytes
+    src_orig, src_resp = db.query(
+        func.coalesce(func.sum(database.TrafficLog.orig_bytes), 0),
+        func.coalesce(func.sum(database.TrafficLog.resp_bytes), 0),
+    ).filter(database.TrafficLog.src_ip == ip).one()
+    dst_orig, dst_resp = db.query(
+        func.coalesce(func.sum(database.TrafficLog.orig_bytes), 0),
+        func.coalesce(func.sum(database.TrafficLog.resp_bytes), 0),
+    ).filter(database.TrafficLog.dst_ip == ip).one()
+    out_traffic = (src_orig or 0) + (dst_resp or 0)
+    in_traffic = (dst_orig or 0) + (src_resp or 0)
     recent_conns = db.query(database.TrafficLog).filter((database.TrafficLog.src_ip == ip) | (database.TrafficLog.dst_ip == ip)).count()
-    
+
     return {
         "status": "success", "ip": node.ip_address, "type": node.device_type,
         "is_quarantined": node.is_quarantined, "is_malicious": node.is_malicious,
@@ -366,7 +454,7 @@ def mitigate_device(req: MitigateRequest, db: Session = Depends(get_db)):
     device = db.query(database.DeviceNode).filter(database.DeviceNode.ip_address == req.ip_address).first()
     if device:
         device.is_quarantined = True
-        device.is_malicious = False # Reset status to 'quarantined' benign
+        # 保留 is_malicious 受害事实，不清除历史攻陷标记
         db.commit()
         return {"status": "success", "message": f"Successfully quarantined device [ {req.ip_address} ] at VLAN layer."}
     return {"status": "error", "message": "Device not found in registry."}

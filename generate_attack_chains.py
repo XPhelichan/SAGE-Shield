@@ -1,12 +1,26 @@
-import os
+import csv
 import datetime
+import os
 import random
 from sqlalchemy.orm import Session
 from database import SessionLocal, engine, Base
 from database import DeviceNode, TrafficLog, ThreatAlert, AttackChain
 
-def generate_chains(scenario="mirai"):
-    print(f"[*] Rebuilding Database Schema for scenario: {scenario}...")
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+MOCK_CSV_DIR = os.path.join(BASE_DIR, "iot_graph_data", "mock")
+
+SCENARIO_SEEDS = {
+    "mirai": 42,
+    "ransomware": 43,
+    "exfiltration": 44,
+    "darpa": 45,
+}
+
+
+def generate_chains(scenario="mirai", seed=None):
+    rng_seed = SCENARIO_SEEDS.get(scenario, 42) if seed is None else seed
+    rng = random.Random(rng_seed)
+    print(f"[*] Rebuilding Database Schema for scenario: {scenario} (seed={rng_seed})...")
     Base.metadata.create_all(bind=engine)
     
     db = SessionLocal()
@@ -93,15 +107,15 @@ def generate_chains(scenario="mirai"):
     
     for _ in range(320):
         if len(benign_ips) < 2: break
-        src = random.choice(benign_ips)
-        dst = random.choice(benign_ips)
+        src = rng.choice(benign_ips)
+        dst = rng.choice(benign_ips)
         if src == dst: continue
         db.add(TrafficLog(
-            timestamp=now + datetime.timedelta(seconds=random.randint(1, 4000)),
+            timestamp=now + datetime.timedelta(seconds=rng.randint(1, 4000)),
             src_ip=src, dst_ip=dst,
-            src_port=random.randint(10000, 60000), dst_port=random.choice([80, 443, 53]),
-            proto=random.choice(["TCP", "UDP"]), duration=random.uniform(0.1, 5.0),
-            orig_bytes=random.randint(100, 5000), resp_bytes=random.randint(100, 15000)
+            src_port=rng.randint(10000, 60000), dst_port=rng.choice([80, 443, 53]),
+            proto=rng.choice(["TCP", "UDP"]), duration=rng.uniform(0.1, 5.0),
+            orig_bytes=rng.randint(100, 5000), resp_bytes=rng.randint(100, 15000)
         ))
     db.commit()
 
@@ -118,7 +132,7 @@ def generate_chains(scenario="mirai"):
         """
         base_time = now + datetime.timedelta(minutes=start_time_offset_min)
         for attacker, target, attack_type, step, dport, proto in steps:
-            base_time += datetime.timedelta(seconds=random.randint(10, 60))
+            base_time += datetime.timedelta(seconds=rng.randint(10, 60))
 
             # ① 攻击链事实（供溯源图 / 横向移动展示）
             db.add(AttackChain(
@@ -127,28 +141,28 @@ def generate_chains(scenario="mirai"):
             ))
 
             # ② 扫描突发：端口发散、零字节、亚秒时长
-            burst = random.randint(28, 48)
+            burst = rng.randint(28, 48)
             for k in range(burst):
                 db.add(TrafficLog(
                     timestamp=base_time + datetime.timedelta(milliseconds=k * 37),
                     src_ip=attacker, dst_ip=target,
-                    src_port=random.randint(30000, 60000),
-                    dst_port=random.choice(SCAN_PORTS),
+                    src_port=rng.randint(30000, 60000),
+                    dst_port=rng.choice(SCAN_PORTS),
                     proto="tcp",
-                    duration=round(random.uniform(0.0, 0.45), 6),
-                    orig_bytes=random.randint(0, 120),
-                    resp_bytes=random.randint(0, 40),
+                    duration=round(rng.uniform(0.0, 0.45), 6),
+                    orig_bytes=rng.randint(0, 120),
+                    resp_bytes=rng.randint(0, 40),
                 ))
 
             # ③ 该步骤的落地动作（真实字节量，区别于扫描）
             db.add(TrafficLog(
                 timestamp=base_time + datetime.timedelta(seconds=30),
                 src_ip=attacker, dst_ip=target,
-                src_port=random.randint(30000, 60000), dst_port=dport,
+                src_port=rng.randint(30000, 60000), dst_port=dport,
                 proto=proto,
-                duration=round(random.uniform(0.2, 3.0), 6),
-                orig_bytes=random.randint(200, 2400),
-                resp_bytes=random.randint(100, 900),
+                duration=round(rng.uniform(0.2, 3.0), 6),
+                orig_bytes=rng.randint(200, 2400),
+                resp_bytes=rng.randint(100, 900),
             ))
 
     # Inject chosen scenario
@@ -209,31 +223,34 @@ def generate_chains(scenario="mirai"):
     
     # --- AUTO EXPORT TO CSV ---
     print(f"[*] Exporting Database state to pure CSV format...")
-    import csv
-    os.makedirs(os.path.join('iot_graph_data', 'mock'), exist_ok=True)
-    
+    os.makedirs(MOCK_CSV_DIR, exist_ok=True)
+
     conn = engine.raw_connection()
-    cursor = conn.cursor()
-    
-    tables_to_export = {
-        "nodes.csv": "device_nodes",
-        "traffic.csv": "traffic_logs",
-        "alerts.csv": "threat_alerts",
-        "attack_chains.csv": "attack_chains"
-    }
-    
-    for filename, table in tables_to_export.items():
-        cursor.execute(f"SELECT * FROM {table}")
-        columns = [description[0] for description in cursor.description]
-        data = cursor.fetchall()
-        
-        filepath = os.path.join('iot_graph_data', 'mock', filename)
-        with open(filepath, 'w', newline='', encoding='utf-8') as f:
-            writer = csv.writer(f)
-            writer.writerow(columns)
-            writer.writerows(data)
-            
-    print(f"[+] CSV mirror files securely written to: iot_graph_data/mock/")
+    try:
+        cursor = conn.cursor()
+
+        tables_to_export = {
+            "nodes.csv": "device_nodes",
+            "traffic.csv": "traffic_logs",
+            "alerts.csv": "threat_alerts",
+            "attack_chains.csv": "attack_chains"
+        }
+
+        for filename, table in tables_to_export.items():
+            cursor.execute(f"SELECT * FROM {table}")
+            columns = [description[0] for description in cursor.description]
+            data = cursor.fetchall()
+
+            filepath = os.path.join(MOCK_CSV_DIR, filename)
+            with open(filepath, 'w', newline='', encoding='utf-8') as f:
+                writer = csv.writer(f)
+                writer.writerow(columns)
+                writer.writerows(data)
+    finally:
+        conn.close()
+        db.close()
+
+    print(f"[+] CSV mirror files securely written to: {MOCK_CSV_DIR}")
 
 if __name__ == "__main__":
     import sys
