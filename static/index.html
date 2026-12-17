@@ -4,11 +4,13 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>智能家居 IoT 安全防御态势感知中心</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath fill='%2300f3ff' d='M16 2L4 7v9c0 7.4 5.1 13.8 12 15 6.9-1.2 12-7.6 12-15V7L16 2z'/%3E%3C/svg%3E">
     <!-- 全部前端资源本地化：断网也能正常演示 -->
     <link rel="stylesheet" href="/static/vendor/fonts-local.css">
     <link rel="stylesheet" href="/static/vendor/boxicons.min.css">
-    <link rel="stylesheet" href="/static/style.css?v=7.3">
+    <link rel="stylesheet" href="/static/style.css?v=8.0">
     <link rel="stylesheet" href="/static/room3d.css?v=1.1">
+    <link rel="stylesheet" href="/static/admin_v1.css?v=1.0">
     <script src="/static/vendor/chart.umd.js"></script>
     <script type="text/javascript" src="/static/vendor/vis-network.min.js"></script>
     <style>
@@ -42,6 +44,7 @@
             <h2>HomeSAGE</h2>
         </div>
         <ul class="nav">
+            <li class="nav-group-label">安全监测大屏</li>
             <li class="nav-item active" data-target="view-dashboard"><i class='bx bxs-dashboard'></i> 总览指挥舱</li>
             <li class="nav-item" data-target="view-topology"><i class='bx bx-network-chart'></i> 拓扑连通链路</li>
             <li class="nav-item" data-target="view-threats"><i class='bx bx-radar'></i> 活跃威胁捕获</li>
@@ -49,6 +52,11 @@
             <li class="nav-item" data-target="view-dataset"><i class='bx bx-server'></i> SQL 数据集观测</li>
             <li class="nav-item" data-target="view-logs"><i class='bx bx-data'></i> 本地边缘日志</li>
             <li class="nav-item" data-target="view-room3d"><i class='bx bx-home-heart'></i> 智慧家居全息舱</li>
+            <li class="nav-group-label">业务管理中心 (v1)</li>
+            <li class="nav-item" data-target="view-v1-homes"><i class='bx bx-buildings'></i> 家庭与成员码</li>
+            <li class="nav-item" data-target="view-v1-devices"><i class='bx bx-devices'></i> 网关设备与隔离</li>
+            <li class="nav-item" data-target="view-v1-approvals"><i class='bx bx-check-square'></i> 审批中心 <span id="navApprovalBadge" class="nav-pill hidden">0</span></li>
+            <li class="nav-item" data-target="view-v1-ops"><i class='bx bx-bell'></i> 告警通知与审计 <span id="navNotifBadge" class="nav-pill hidden">0</span></li>
         </ul>
         
         <!-- Interactive Scenario Panel -->
@@ -71,7 +79,19 @@
                 <h1>智能家居 IoT 安全防御态势感知平台</h1>
                 <p>实时边缘网络流监控 与 GNN 零日异常截断系统</p>
             </div>
-            <div class="status-indicator">
+            <div class="status-indicator header-right">
+                <div class="v1-session-bar glass">
+                    <div id="v1HomeSwitchWrap" class="v1-home-switch hidden">
+                        <i class='bx bx-home-alt'></i>
+                        <select id="v1HomeSelect" class="v1-select-compact" aria-label="切换当前家庭"></select>
+                        <span id="v1HomeModeTag" class="v1-tag">个人</span>
+                    </div>
+                    <div class="v1-user-chip">
+                        <span id="v1UserLabel">未登录管理端</span>
+                        <button id="v1OpenAuthBtn" class="v1-btn-sm v1-btn-cyan" type="button"><i class='bx bx-log-in'></i> 登录</button>
+                        <button id="v1LogoutBtn" class="v1-btn-sm v1-btn-ghost hidden" type="button"><i class='bx bx-log-out'></i> 退出</button>
+                    </div>
+                </div>
                 <span id="systemStatusBadge" class="badge">系统初始化连接中...</span>
             </div>
         </header>
@@ -340,8 +360,358 @@ No active AI processes currently hooked.
             </div>
         </div>
 
+        <!-- VIEW 8: V1 HOMES, MEMBERS & CODES (F-18, F-19, F-21) -->
+        <div id="view-v1-homes" class="page-view v1-view">
+            <div class="v1-auth-gate glass" data-v1-gate></div>
+            <div class="v1-body hidden" data-v1-body>
+                <div class="v1-section-head glass">
+                    <div>
+                        <h3 class="cyber-heading" style="margin-bottom:6px;"><i class='bx bx-buildings'></i> 家庭 / 组织与双模式管理</h3>
+                        <p class="v1-subtext">支持个人模式与集体模式兼容管理，配置中危隔离策略，发放邀请码与设备认领码。</p>
+                    </div>
+                    <div class="v1-inline-actions">
+                        <button id="v1RefreshHomesBtn" class="v1-btn v1-btn-cyan" type="button"><i class='bx bx-refresh'></i> 刷新数据</button>
+                    </div>
+                </div>
+
+                <div class="v1-grid-2">
+                    <div class="v1-card glass">
+                        <h4 class="v1-card-title"><i class='bx bx-plus-circle'></i> 创建家庭 / 组织</h4>
+                        <form id="v1CreateHomeForm" class="v1-form-row">
+                            <input id="v1NewHomeName" class="v1-input" type="text" placeholder="名称，如：1号楼智慧公寓 / 我的家" required maxlength="100">
+                            <select id="v1NewHomeMode" class="v1-select">
+                                <option value="managed">集体模式 (managed)</option>
+                                <option value="personal">个人模式 (personal)</option>
+                            </select>
+                            <button class="v1-btn v1-btn-cyan" type="submit"><i class='bx bx-check'></i> 创建</button>
+                        </form>
+                        <hr class="v1-divider">
+                        <h4 class="v1-card-title"><i class='bx bx-key'></i> 兑换邀请码 / 认领码</h4>
+                        <form id="v1JoinHomeForm" class="v1-form-row">
+                            <input id="v1RedeemCodeInput" class="v1-input" type="text" placeholder="输入 INV-... 或 CLM-..." required>
+                            <button class="v1-btn v1-btn-purple" type="submit"><i class='bx bx-link'></i> 兑换加入</button>
+                        </form>
+                    </div>
+
+                    <div class="v1-card glass">
+                        <h4 class="v1-card-title"><i class='bx bx-cog'></i> 当前家庭策略与模式</h4>
+                        <div id="v1CurrentHomeCard" class="v1-kv-list">
+                            <div class="empty-state" style="padding:20px;">请先创建或选择一个家庭/组织</div>
+                        </div>
+                        <div id="v1HomeAdminControls" class="v1-action-bar hidden">
+                            <button id="v1UpgradeHomeBtn" class="v1-btn v1-btn-yellow hidden" type="button"><i class='bx bx-up-arrow-circle'></i> 升级为集体模式</button>
+                            <select id="v1PolicySelect" class="v1-select" style="max-width:260px;">
+                                <option value="auto_fallback">中危策略：倒计时自动隔离 (auto_fallback)</option>
+                                <option value="admin_approval">中危策略：管理员审批+兜底 (admin_approval)</option>
+                            </select>
+                            <button id="v1SavePolicyBtn" class="v1-btn v1-btn-cyan" type="button"><i class='bx bx-save'></i> 保存策略</button>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="v1-grid-2">
+                    <div class="v1-card glass">
+                        <div class="v1-card-head">
+                            <h4 class="v1-card-title"><i class='bx bx-group'></i> 家庭成员列表</h4>
+                            <span id="v1MemberCount" class="v1-tag">0 人</span>
+                        </div>
+                        <div class="v1-table-wrap">
+                            <table class="v1-table">
+                                <thead>
+                                    <tr><th>ID</th><th>用户名</th><th>手机号</th><th>角色</th><th>加入时间</th></tr>
+                                </thead>
+                                <tbody id="v1MembersBody">
+                                    <tr><td colspan="5" class="empty-state">暂无成员</td></tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+
+                    <div class="v1-card glass">
+                        <div class="v1-card-head">
+                            <h4 class="v1-card-title"><i class='bx bx-qr'></i> 邀请码 / 设备认领码管理</h4>
+                        </div>
+                        <div id="v1CodeGeneratorWrap" class="v1-stack-sm">
+                            <form id="v1GenInviteForm" class="v1-form-row">
+                                <input id="v1InviteExpires" class="v1-input v1-input-xs" type="number" min="5" value="1440" title="有效期(分钟)" placeholder="有效期(分)">
+                                <input id="v1InviteMaxUses" class="v1-input v1-input-xs" type="number" min="1" value="5" title="可用次数" placeholder="次数">
+                                <button class="v1-btn v1-btn-cyan" type="submit"><i class='bx bx-user-plus'></i> 生成邀请码</button>
+                            </form>
+                            <form id="v1GenClaimForm" class="v1-form-row">
+                                <select id="v1ClaimDeviceSelect" class="v1-select">
+                                    <option value="">选择设备生成认领码...</option>
+                                </select>
+                                <input id="v1ClaimExpires" class="v1-input v1-input-xs" type="number" min="5" value="1440" title="有效期(分钟)">
+                                <button class="v1-btn v1-btn-purple" type="submit"><i class='bx bx-chip'></i> 生成认领码</button>
+                            </form>
+                        </div>
+                        <div class="v1-table-wrap" style="margin-top:12px;">
+                            <table class="v1-table">
+                                <thead>
+                                    <tr><th>编码</th><th>类型</th><th>设备</th><th>次数</th><th>状态</th><th>过期时间</th></tr>
+                                </thead>
+                                <tbody id="v1CodesBody">
+                                    <tr><td colspan="6" class="empty-state">暂无邀请码/认领码</td></tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- VIEW 9: V1 GATEWAYS, DEVICES & ISOLATION (F-20, F-22) -->
+        <div id="view-v1-devices" class="page-view v1-view">
+            <div class="v1-auth-gate glass" data-v1-gate></div>
+            <div class="v1-body hidden" data-v1-body>
+                <div class="v1-section-head glass">
+                    <div>
+                        <h3 class="cyber-heading" style="margin-bottom:6px;"><i class='bx bx-devices'></i> 网关绑定、设备台账与风险分级隔离</h3>
+                        <p class="v1-subtext">管理模拟网关、自动发现/预置/分配设备、筛选未认领资产、标记受限及执行低/中/高危分级隔离与解除。</p>
+                    </div>
+                    <div class="v1-inline-actions">
+                        <button id="v1DiscoverBtn" class="v1-btn v1-btn-purple" type="button"><i class='bx bx-radar'></i> 发现模拟设备</button>
+                        <button id="v1RefreshDevicesBtn" class="v1-btn v1-btn-cyan" type="button"><i class='bx bx-refresh'></i> 刷新台账</button>
+                    </div>
+                </div>
+
+                <div class="v1-grid-2">
+                    <div class="v1-card glass">
+                        <div class="v1-card-head">
+                            <h4 class="v1-card-title"><i class='bx bx-wifi'></i> 模拟网关列表</h4>
+                            <span id="v1GatewayCount" class="v1-tag">0 台</span>
+                        </div>
+                        <form id="v1BindGatewayForm" class="v1-form-row" style="margin-bottom:12px;">
+                            <input id="v1GatewayName" class="v1-input" type="text" placeholder="网关名称，如：客厅边缘网关" required>
+                            <input id="v1GatewayUid" class="v1-input" type="text" placeholder="可选 UID（留空自动生成）">
+                            <button class="v1-btn v1-btn-cyan" type="submit"><i class='bx bx-plug'></i> 绑定网关</button>
+                        </form>
+                        <div class="v1-table-wrap">
+                            <table class="v1-table">
+                                <thead>
+                                    <tr><th>名称</th><th>UID</th><th>类型</th><th>状态</th><th>最近心跳</th><th>操作</th></tr>
+                                </thead>
+                                <tbody id="v1GatewaysBody">
+                                    <tr><td colspan="6" class="empty-state">尚未绑定网关</td></tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+
+                    <div class="v1-card glass">
+                        <div class="v1-card-head">
+                            <h4 class="v1-card-title"><i class='bx bx-plus-medical'></i> 管理员预置 / 分配设备</h4>
+                        </div>
+                        <form id="v1CreateDeviceForm" class="v1-form-grid">
+                            <input id="v1DevName" class="v1-input" type="text" placeholder="设备名称（如：玄关智能门锁）" required>
+                            <input id="v1DevType" class="v1-input" type="text" placeholder="类型（Smart Lock / Camera）" value="Smart Camera">
+                            <input id="v1DevRoom" class="v1-input" type="text" placeholder="所在房间（客厅 / 卧室）" value="客厅">
+                            <input id="v1DevIp" class="v1-input" type="text" placeholder="IP（可选，如 192.168.10.66）">
+                            <select id="v1DevAssignSelect" class="v1-select">
+                                <option value="">暂不分配（设为未认领 unclaimed）</option>
+                            </select>
+                            <button class="v1-btn v1-btn-cyan" type="submit"><i class='bx bx-save'></i> 预置录入</button>
+                        </form>
+                    </div>
+                </div>
+
+                <div class="v1-card glass">
+                    <div class="v1-card-head">
+                        <h4 class="v1-card-title"><i class='bx bx-list-ul'></i> 设备安全台账与隔离控制</h4>
+                        <div class="v1-filter-bar">
+                            <button class="v1-chip active" data-binding-filter="" type="button">全部</button>
+                            <button class="v1-chip" data-binding-filter="unclaimed" type="button">未认领</button>
+                            <button class="v1-chip" data-binding-filter="pending_confirm" type="button">待确认</button>
+                            <button class="v1-chip" data-binding-filter="bound" type="button">已绑定</button>
+                        </div>
+                    </div>
+                    <div class="v1-table-wrap">
+                        <table class="v1-table">
+                            <thead>
+                                <tr>
+                                    <th>设备</th>
+                                    <th>IP / 房间</th>
+                                    <th>绑定状态 / 归属</th>
+                                    <th>防护状态 / 风险</th>
+                                    <th>操作（分配 / 受限 / 分级隔离 / 解除）</th>
+                                </tr>
+                            </thead>
+                            <tbody id="v1DevicesBody">
+                                <tr><td colspan="5" class="empty-state">暂无设备，请绑定网关后发现或手动预置</td></tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- VIEW 10: V1 APPROVAL CENTER (F-23) -->
+        <div id="view-v1-approvals" class="page-view v1-view">
+            <div class="v1-auth-gate glass" data-v1-gate></div>
+            <div class="v1-body hidden" data-v1-body>
+                <div class="v1-section-head glass">
+                    <div>
+                        <h3 class="cyber-heading" style="margin-bottom:6px;"><i class='bx bx-check-square'></i> 审批中心（受限设备 / 解除隔离 / 中危审批）</h3>
+                        <p class="v1-subtext">管理员审批成员提交的受限添加、解除限制、解除隔离及中危隔离审批单，并实时反馈执行状态。</p>
+                    </div>
+                    <div class="v1-inline-actions">
+                        <select id="v1ApprovalStatusFilter" class="v1-select" style="width:160px;">
+                            <option value="">全部状态</option>
+                            <option value="pending" selected>待审批 (pending)</option>
+                            <option value="approved">已通过 (approved)</option>
+                            <option value="rejected">已驳回 (rejected)</option>
+                            <option value="withdrawn">已撤回 (withdrawn)</option>
+                            <option value="expired">已过期 (expired)</option>
+                        </select>
+                        <button id="v1RefreshApprovalsBtn" class="v1-btn v1-btn-cyan" type="button"><i class='bx bx-refresh'></i> 刷新审批</button>
+                    </div>
+                </div>
+
+                <div class="v1-card glass">
+                    <div class="v1-table-wrap">
+                        <table class="v1-table">
+                            <thead>
+                                <tr>
+                                    <th>#</th>
+                                    <th>申请类型</th>
+                                    <th>设备</th>
+                                    <th>申请人 / 理由</th>
+                                    <th>审批状态 / 执行结果</th>
+                                    <th>时间</th>
+                                    <th>处理</th>
+                                </tr>
+                            </thead>
+                            <tbody id="v1ApprovalsBody">
+                                <tr><td colspan="7" class="empty-state">暂无审批记录</td></tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- VIEW 11: V1 ALERTS, NOTIFICATIONS, AUDIT & DEMO INJECT (F-24) -->
+        <div id="view-v1-ops" class="page-view v1-view">
+            <div class="v1-auth-gate glass" data-v1-gate></div>
+            <div class="v1-body hidden" data-v1-body>
+                <div class="v1-section-head glass">
+                    <div>
+                        <h3 class="cyber-heading" style="margin-bottom:6px;"><i class='bx bx-bell'></i> 业务告警、通知中心与操作审计</h3>
+                        <p class="v1-subtext">集中处置 v1 告警状态（open → acknowledged → resolved）、管理通知已读、审计操作轨迹及管理端演示场景同步。</p>
+                    </div>
+                    <div class="v1-inline-actions">
+                        <select id="v1DemoScenarioSelect" class="v1-select" style="width:190px;">
+                            <option value="mirai">Mirai 僵尸网络</option>
+                            <option value="ransomware">LockBit 勒索传播</option>
+                            <option value="exfiltration">DNS 隐蔽泄露</option>
+                            <option value="darpa">DARPA TC 溯源</option>
+                        </select>
+                        <button id="v1DemoInjectBtn" class="v1-btn v1-btn-purple" type="button"><i class='bx bx-cloud-upload'></i> 注入演示数据到当前家庭</button>
+                        <button id="v1RefreshOpsBtn" class="v1-btn v1-btn-cyan" type="button"><i class='bx bx-refresh'></i> 刷新全部</button>
+                    </div>
+                </div>
+
+                <div class="v1-grid-2">
+                    <div class="v1-card glass">
+                        <div class="v1-card-head">
+                            <h4 class="v1-card-title"><i class='bx bx-error'></i> 业务告警列表 (/api/v1/alerts)</h4>
+                            <select id="v1AlertStatusFilter" class="v1-select-compact">
+                                <option value="">全部</option>
+                                <option value="open">未处理 (open)</option>
+                                <option value="acknowledged">已确认</option>
+                                <option value="resolved">已解决</option>
+                            </select>
+                        </div>
+                        <div class="v1-table-wrap">
+                            <table class="v1-table">
+                                <thead>
+                                    <tr><th>设备 / 等级</th><th>告警内容</th><th>状态</th><th>时间</th><th>操作</th></tr>
+                                </thead>
+                                <tbody id="v1AlertsBody">
+                                    <tr><td colspan="5" class="empty-state">暂无业务告警</td></tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+
+                    <div class="v1-card glass">
+                        <div class="v1-card-head">
+                            <h4 class="v1-card-title"><i class='bx bx-message-square-dots'></i> 个人通知中心</h4>
+                            <button id="v1ReadAllNotifsBtn" class="v1-btn-sm v1-btn-cyan" type="button"><i class='bx bx-check-double'></i> 全部已读</button>
+                        </div>
+                        <div id="v1NotifsList" class="v1-notif-list">
+                            <div class="empty-state" style="padding:24px;">暂无通知</div>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="v1-card glass">
+                    <div class="v1-card-head">
+                        <h4 class="v1-card-title"><i class='bx bx-history'></i> 家庭操作审计日志 (/api/v1/audit-logs)</h4>
+                        <span id="v1AuditHint" class="v1-subtext">仅管理员可见</span>
+                    </div>
+                    <div class="v1-table-wrap">
+                        <table class="v1-table">
+                            <thead>
+                                <tr><th>时间</th><th>操作者</th><th>动作</th><th>目标</th><th>详情</th></tr>
+                            </thead>
+                            <tbody id="v1AuditBody">
+                                <tr><td colspan="5" class="empty-state">暂无审计日志</td></tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+            </div>
+        </div>
+
     </div>
-    <script src="/static/main.js?v=7.5"></script>
+
+    <!-- V1 AUTH MODAL -->
+    <div id="v1AuthModal" class="v1-modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="v1AuthModalTitle">
+        <div class="v1-modal glass">
+            <div class="v1-modal-head">
+                <h3 id="v1AuthModalTitle"><i class='bx bx-shield-alt-2'></i> 管理端账号登录 / 注册</h3>
+                <button id="v1CloseAuthBtn" class="v1-icon-close" type="button" aria-label="关闭"><i class='bx bx-x'></i></button>
+            </div>
+            <div class="v1-tabs">
+                <button class="v1-tab active" data-auth-tab="login" type="button">账号登录</button>
+                <button class="v1-tab" data-auth-tab="register" type="button">注册新账号</button>
+            </div>
+            <form id="v1LoginForm" class="v1-stack">
+                <label class="v1-field"><span>用户名或手机号</span><input id="v1LoginAccount" class="v1-input" type="text" required placeholder="输入用户名或手机号"></label>
+                <label class="v1-field"><span>密码</span><input id="v1LoginPassword" class="v1-input" type="password" required placeholder="输入密码"></label>
+                <button class="v1-btn v1-btn-cyan" type="submit"><i class='bx bx-log-in'></i> 登录</button>
+            </form>
+            <form id="v1RegisterForm" class="v1-stack hidden">
+                <label class="v1-field"><span>用户名（至少 3 位）</span><input id="v1RegUsername" class="v1-input" type="text" minlength="3" required placeholder="例如 admin_home"></label>
+                <label class="v1-field"><span>手机号（可选）</span><input id="v1RegPhone" class="v1-input" type="text" placeholder="例如 13800000001"></label>
+                <label class="v1-field"><span>密码（至少 6 位）</span><input id="v1RegPassword" class="v1-input" type="password" minlength="6" required placeholder="至少 6 位密码"></label>
+                <button class="v1-btn v1-btn-purple" type="submit"><i class='bx bx-user-plus'></i> 注册并登录</button>
+            </form>
+            <hr class="v1-divider">
+            <div class="v1-demo-box">
+                <span class="v1-subtext">测试环境快捷入口（demo-login）：</span>
+                <div class="v1-inline-actions">
+                    <button id="v1DemoAdminBtn" class="v1-btn-sm v1-btn-cyan" type="button"><i class='bx bx-crown'></i> 管理员一键登录</button>
+                    <button id="v1DemoMemberBtn" class="v1-btn-sm v1-btn-purple" type="button"><i class='bx bx-user'></i> 普通成员一键登录</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- V1 ACTION / DETAIL MODAL -->
+    <div id="v1ActionModal" class="v1-modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="v1ActionModalTitle">
+        <div class="v1-modal v1-modal-wide glass">
+            <div class="v1-modal-head">
+                <h3 id="v1ActionModalTitle">操作确认</h3>
+                <button id="v1CloseActionBtn" class="v1-icon-close" type="button" aria-label="关闭"><i class='bx bx-x'></i></button>
+            </div>
+            <div id="v1ActionModalBody"></div>
+        </div>
+    </div>
+
+    <script src="/static/main.js?v=8.0"></script>
     <script src="/static/room3d.js?v=1.4"></script>
+    <script src="/static/admin_v1.js?v=1.0"></script>
 </body>
 </html>

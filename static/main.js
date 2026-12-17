@@ -69,11 +69,47 @@ function restoreModelMetrics() {
     } catch (_) {}
 }
 
+function parseUtcDate(value) {
+    if (!value) return null;
+    if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value;
+    const raw = String(value).trim();
+    if (!raw) return null;
+    if (/^\d{2}:\d{2}:\d{2}$/.test(raw)) {
+        const now = new Date();
+        const yyyy = now.getUTCFullYear();
+        const mm = String(now.getUTCMonth() + 1).padStart(2, '0');
+        const dd = String(now.getUTCDate()).padStart(2, '0');
+        const d = new Date(`${yyyy}-${mm}-${dd}T${raw}Z`);
+        return Number.isNaN(d.getTime()) ? null : d;
+    }
+    if (/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}/.test(raw)) {
+        const iso = raw.replace(' ', 'T');
+        const normalized = /(Z|[+-]\d{2}:?\d{2})$/i.test(iso) ? iso : `${iso}Z`;
+        const d = new Date(normalized);
+        return Number.isNaN(d.getTime()) ? null : d;
+    }
+    return null;
+}
+
+function formatLocalDateTime(value, mode = 'datetime') {
+    if (value === null || value === undefined || value === '') return '--';
+    const d = parseUtcDate(value);
+    if (!d) return String(value);
+    if (mode === 'time') {
+        return d.toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    }
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    const hh = String(d.getHours()).padStart(2, '0');
+    const mm = String(d.getMinutes()).padStart(2, '0');
+    const ss = String(d.getSeconds()).padStart(2, '0');
+    return `${y}-${m}-${day} ${hh}:${mm}:${ss}`;
+}
+
 function formatAlertTimestamp(ts) {
     if (!ts) return '';
-    const s = String(ts);
-    const m = s.match(/(\d{2}:\d{2}:\d{2})/);
-    return m ? m[1] : s;
+    return formatLocalDateTime(ts, 'time');
 }
 
 function escapeHtml(val) {
@@ -121,6 +157,8 @@ function showToast(message, type = 'error', dedupKey = null) {
 window.escapeHtml = escapeHtml;
 window.showToast = showToast;
 window.recordDefenseLatency = recordDefenseLatency;
+window.parseUtcDate = parseUtcDate;
+window.formatLocalDateTime = formatLocalDateTime;
 
 Chart.defaults.color = "#6babc2";
 Chart.defaults.font.family = "'Noto Sans SC', sans-serif";
@@ -146,6 +184,9 @@ document.querySelectorAll('.nav-item').forEach(item => {
         else if (targetId === "view-dataset") { loadDataset(currentDatasetTable || 'DeviceNode'); }
         else if (targetId === "view-logs") { fetchEdgeLogs(); }
         else if (targetId === "view-room3d") { if (typeof buildRoom3D === 'function') buildRoom3D(); }
+        else if (targetId && targetId.startsWith("view-v1-")) {
+            if (typeof window.onV1ViewActivated === 'function') window.onV1ViewActivated(targetId);
+        }
     });
 });
 
@@ -256,7 +297,7 @@ function renderAlertsTable(tbodyId, alerts, quarantinedSet) {
         tdIp.textContent = `【${ip}】`;
 
         const tdTime = document.createElement('td');
-        tdTime.textContent = alert.time ?? formatAlertTimestamp(alert.timestamp);
+        tdTime.textContent = formatAlertTimestamp(alert.timestamp ?? alert.time);
 
         const tdConf = document.createElement('td');
         const confSpan = document.createElement('span');
@@ -780,6 +821,8 @@ window.loadDataset = async function(tableName) {
                     span.style.color = val ? 'var(--red)' : 'var(--green)';
                     span.textContent = val ? 'TRUE' : 'FALSE';
                     td.appendChild(span);
+                } else if (typeof val === 'string' && /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}/.test(val)) {
+                    td.textContent = formatLocalDateTime(val);
                 } else {
                     td.textContent = val !== null && val !== undefined ? String(val) : 'NULL';
                 }
@@ -813,7 +856,7 @@ async function fetchEdgeLogs() {
         data.logs.forEach(lg => {
             const tr = document.createElement('tr');
             const specs = [
-                { val: lg.time, cls: 'mono-cell', style: 'color:var(--text-sec);', tip: true },
+                { val: formatLocalDateTime(lg.time), cls: 'mono-cell', style: 'color:var(--text-sec);', tip: true },
                 { val: lg.src, cls: 'mono-cell', style: 'color:#e0faff;', tip: true },
                 { val: lg.dst, cls: 'mono-cell', style: 'color:var(--cyan);', tip: true },
                 { val: lg.proto, cls: '', style: 'color:var(--purple); font-weight:900;', tip: false },
