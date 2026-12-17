@@ -370,3 +370,36 @@ def test_admin_demo_inject_multiple_homes():
     assert len(devices1) > 0 and len(devices2) > 0
     assert all(d["binding_source"] == "demo" for d in devices1 + devices2)
     assert {d["device_id"] for d in devices1}.isdisjoint({d["device_id"] for d in devices2})
+
+
+def test_withdraw_isolation_approval_cancels_countdown():
+    _admin, admin_h = _register("withdraw_admin")
+    _member, member_h = _register("withdraw_member")
+    home = _create_home(admin_h, "Withdraw Home", mode="managed")
+    home_id = home["id"]
+    inv = client.post("/api/v1/codes/invite", json={"home_id": home_id}, headers=admin_h).json()
+    client.post("/api/v1/codes/redeem", json={"code": inv["code"]}, headers=member_h)
+    member_id = client.get("/api/v1/auth/me", headers=member_h).json()["user"]["id"]
+    device = client.post("/api/v1/devices", json={
+        "home_id": home_id, "name": "Camera", "binding_source": "admin_assign",
+        "assign_to_user_id": member_id,
+    }, headers=admin_h).json()
+    device_id = device["device_id"]
+    client.post(f"/api/v1/devices/{device_id}/confirm", headers=member_h)
+    client.post(f"/api/v1/homes/{home_id}/policy",
+                json={"medium_risk_policy": "admin_approval"}, headers=admin_h)
+    r = client.post(f"/api/v1/devices/{device_id}/risk-events",
+                    json={"risk_level": "medium", "reason": "可疑流量", "countdown_seconds": 600},
+                    headers=admin_h)
+    assert r.status_code == 200, r.text
+    approval_id = r.json()["approval"]["id"]
+    # 申请人（此处为 home.owner）撤回审批单后，倒计时隔离应一并取消
+    r = client.post(f"/api/v1/approvals/{approval_id}/withdraw", headers=admin_h)
+    assert r.status_code == 200, r.text
+    assert r.json()["status"] == "withdrawn"
+    dev = client.get(f"/api/v1/devices/{device_id}", headers=admin_h).json()
+    assert dev["protection_status"] == "protected"
+    records = client.get(f"/api/v1/devices/{device_id}/isolation-records", headers=admin_h).json()
+    assert records[0]["status"] == "cancelled"
+    audit_logs = client.get(f"/api/v1/audit-logs?home_id={home_id}", headers=admin_h).json()
+    assert any(x["action"] == "isolation_countdown_cancelled_by_withdraw" for x in audit_logs)

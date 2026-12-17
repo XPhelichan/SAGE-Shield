@@ -553,6 +553,23 @@ def withdraw_request(db, req, user):
     req.decision_reason = "申请人撤回"
     req.decided_at = now
     req.updated_at = now
+    if req.request_type == database.APPROVAL_ISOLATION_APPROVE:
+        device = db.get(database.Device, req.device_id)
+        if device:
+            record = _active_isolation(db, device.id)
+            if record and record.status == database.ISOLATION_PENDING_COUNTDOWN:
+                record.status = database.ISOLATION_CANCELLED
+                record.ended_at = now
+                record.updated_at = now
+                device.protection_status = (database.PROTECTION_PROTECTED
+                                            if device.binding_status == database.BINDING_BOUND
+                                            else database.PROTECTION_UNPROTECTED)
+                device.updated_at = now
+                audit(db, "isolation_countdown_cancelled_by_withdraw", "device",
+                      device.id, device.home_id, user.id, "user", "中危隔离审批撤回，倒计时取消")
+                notify_device_owner(db, device, "中危隔离倒计时已取消",
+                                    f"{device.name} 的中危隔离审批已撤回，倒计时已取消",
+                                    "isolation", "isolation", record.id)
     audit(db, "approval_withdrawn", "approval", req.id, req.home_id, user.id, "user",
           "申请人撤回")
     notify_home_admins(db, req.home_id, "申请已撤回",
