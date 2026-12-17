@@ -4,7 +4,9 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import declarative_base
 from sqlalchemy.orm import sessionmaker
+import csv
 import datetime
+import gzip
 import os
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -305,4 +307,82 @@ class Notification(Base):
     created_at = Column(DateTime, default=datetime.datetime.utcnow)
 
 
-Base.metadata.create_all(bind=engine)
+# ── 流量数据保留与归档 ──────────────────────────────────────────
+def archive_and_purge_traffic(db=None, retention_days=None, archive_dir=None, now=None):
+    """归档并清理超过保留期的流量日志，返回处理摘要。
+
+    默认保留天数由 SAGE_TRAFFIC_RETENTION_DAYS 控制（默认 7 天），
+    归档文件写入 SAGE_TRAFFIC_ARCHIVE_DIR 或项目根目录 archives/。
+    """
+    own_session = db is None
+    db = db or SessionLocal()
+    try:
+        if retention_days is None:
+            retention_days = int(os.environ.get("SAGE_TRAFFIC_RETENTION_DAYS", "7"))
+        reference_now = now or datetime.datetime.utcnow()
+        cutoff = reference_now - datetime.timedelta(days=int(retention_days))
+        rows = db.query(TrafficLog).filter(
+            TrafficLog.timestamp < cutoff
+        ).order_by(TrafficLog.id.asc()).all()
+        if not rows:
+            return {
+                "archived_rows": 0,
+                "deleted_rows": 0,
+                "archive_file": None,
+                "cutoff": cutoff.isoformat() + "Z",
+            }
+
+        target_dir = (archive_dir
+                      or os.environ.get("SAGE_TRAFFIC_ARCHIVE_DIR")
+                      or os.path.join(BASE_DIR, "archives"))
+        os.makedirs(target_dir, exist_ok=True)
+        stamp = reference_now.strftime("%Y%m%d_%H%M%S")
+        archive_path = os.path.join(target_dir, f"traffic_archive_{stamp}.csv.gz")
+        suffix = 1
+        while os.path.exists(archive_path):
+            archive_path = os.path.join(target_dir, f"traffic_archive_{stamp}_{suffix}.csv.gz")
+            suffix += 1
+
+        columns = [
+            "id", "timestamp", "src_ip", "dst_ip", "src_port", "dst_port",
+            "proto", "duration", "orig_bytes", "resp_bytes",
+        ]
+        with gzip.open(archive_path, "wt", newline="", encoding="utf-8") as fh:
+            writer = csv.writer(fh)
+            writer.writerow(columns)
+            for row in rows:
+                writer.writerow([
+                    row.id,
+                    row.timestamp.isoformat() if row.timestamp else "",
+                    row.src_ip, row.dst_ip, row.src_port, row.dst_port,
+                    row.proto, row.duration, row.orig_bytes, row.resp_bytes,
+                ])
+
+        ids = [row.id for row in rows]
+        affected_ips = {row.src_ip for row in rows} | {row.dst_ip for row in rows}
+        for i in range(0, len(ids), 500):
+            chunk = ids[i:i + 500]
+            db.query(TrafficLog).filter(TrafficLog.id.in_(chunk)).delete(synchronize_session=False)
+        db.flush()
+        for ip in affected_ips:
+            node = db.query(DeviceNode).filter(DeviceNode.ip_address == ip).first()
+            if node:
+                node.out_degree = db.query(TrafficLog).filter(TrafficLog.src_ip == ip).count()
+                node.in_degree = db.query(TrafficLog).filter(TrafficLog.dst_ip == ip).count()
+        db.commit()
+        return {
+            "archived_rows": len(rows),
+            "deleted_rows": len(ids),
+            "archive_file": archive_path,
+            "cutoff": cutoff.isoformat() + "Z",
+        }
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        if own_session:
+            db.close()
+
+
+if os.environ.get("SAGE_AUTO_CREATE_TABLES", "1").lower() not in ("0", "false", "no", "off"):
+    Base.metadata.create_all(bind=engine)

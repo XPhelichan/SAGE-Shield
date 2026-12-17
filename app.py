@@ -1,26 +1,81 @@
 from fastapi import FastAPI, Depends, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from sqlalchemy.orm import Session
-from sqlalchemy import func
+from sqlalchemy import func, text
+from collections import deque
 import database
 import api_v1
+import security
 import services
 from contextlib import asynccontextmanager
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 import datetime
 import json
+import logging
 import os
 import subprocess
 import sys
 import threading
+import time
+import uuid
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = database.DB_PATH
 RESULT_JSON = os.path.join(BASE_DIR, "analysis_result.json")
 MODEL_CACHE_PATH = os.path.join(BASE_DIR, "model_cache.pt")
 _analysis_lock = threading.Lock()
+APP_STARTED_AT = time.time()
+
+ANALYSIS_RESULT_SCHEMA_VERSION = 1
+RATE_LIMIT_PER_MINUTE = int(os.environ.get("SAGE_RATE_LIMIT_PER_MINUTE", "300"))
+RATE_LIMIT_WINDOW_SECONDS = float(os.environ.get("SAGE_RATE_LIMIT_WINDOW_SECONDS", "60"))
+BULK_TRAFFIC_MAX = int(os.environ.get("SAGE_BULK_TRAFFIC_MAX", "1000"))
+API_KEY = os.environ.get("SAGE_API_KEY", "").strip()
+PUBLIC_V1_PATHS = {
+    "/api/v1/auth/register",
+    "/api/v1/auth/login",
+    "/api/v1/auth/refresh",
+    "/api/v1/auth/demo-login",
+}
+_rate_lock = threading.Lock()
+_rate_buckets = {}
+
+
+# ── 结构化 JSON 日志 ───────────────────────────────────────────
+class JsonFormatter(logging.Formatter):
+    _STANDARD_ATTRS = {
+        "name", "msg", "args", "levelname", "levelno", "pathname", "filename",
+        "module", "exc_info", "exc_text", "stack_info", "lineno", "funcName",
+        "created", "msecs", "relativeCreated", "thread", "threadName",
+        "processName", "process", "message", "asctime",
+    }
+
+    def format(self, record):
+        payload = {
+            "timestamp": datetime.datetime.utcnow().isoformat(timespec="milliseconds") + "Z",
+            "level": record.levelname,
+            "logger": record.name,
+            "message": record.getMessage(),
+        }
+        for key, value in record.__dict__.items():
+            if key in self._STANDARD_ATTRS or key.startswith("_"):
+                continue
+            payload[key] = value
+        if record.exc_info:
+            payload["exception"] = self.formatException(record.exc_info)
+        return json.dumps(payload, ensure_ascii=False, default=str)
+
+
+logger = logging.getLogger("sage_shield")
+logger.setLevel(os.environ.get("SAGE_LOG_LEVEL", "INFO").upper())
+if not logger.handlers:
+    _log_handler = logging.StreamHandler()
+    _log_handler.setFormatter(JsonFormatter())
+    logger.addHandler(_log_handler)
+    logger.propagate = False
+
 
 # ── 告警判定策略 ───────────────────────────────────────────────
 # 一条告警必须同时满足两个条件，缺一不可：
@@ -32,13 +87,35 @@ ALERT_PROB_THRESHOLD = float(os.environ.get("SAGE_PROB_THRESHOLD", "0.5"))
 ALERT_MIN_OUT_DEGREE = int(os.environ.get("SAGE_MIN_OUT_DEGREE", "5"))
 
 
+def _client_ip(request) -> str:
+    return request.client.host if request.client else "unknown"
+
+
+def _check_rate_limit(key: str):
+    now = time.monotonic()
+    with _rate_lock:
+        bucket = _rate_buckets.get(key)
+        if bucket is None:
+            bucket = deque()
+            _rate_buckets[key] = bucket
+        while bucket and now - bucket[0] >= RATE_LIMIT_WINDOW_SECONDS:
+            bucket.popleft()
+        if len(bucket) >= RATE_LIMIT_PER_MINUTE:
+            retry_after = max(1, int(RATE_LIMIT_WINDOW_SECONDS - (now - bucket[0])))
+            return False, retry_after
+        bucket.append(now)
+        return True, max(0, RATE_LIMIT_PER_MINUTE - len(bucket))
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     services.start_scheduler()
+    logger.info("application_started", extra={"event": "startup"})
     try:
         yield
     finally:
         services.stop_scheduler()
+        logger.info("application_stopped", extra={"event": "shutdown"})
 
 
 app = FastAPI(title="Smart Home IoT Security Dashboard", lifespan=lifespan)
@@ -49,6 +126,79 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def security_and_logging_middleware(request, call_next):
+    started = time.perf_counter()
+    request_id = request.headers.get("x-request-id") or uuid.uuid4().hex[:12]
+    path = request.url.path.rstrip("/") or "/"
+    client_ip = _client_ip(request)
+    base_headers = {"X-Request-ID": request_id, "Access-Control-Allow-Origin": "*"}
+    rate_headers = {}
+
+    if path.startswith("/api/") and path != "/api/health" and request.method != "OPTIONS":
+        allowed, value = _check_rate_limit(client_ip)
+        if not allowed:
+            logger.warning("rate_limit_exceeded", extra={
+                "event": "rate_limit_exceeded", "request_id": request_id,
+                "client_ip": client_ip, "path": path, "method": request.method,
+            })
+            headers = dict(base_headers)
+            headers["Retry-After"] = str(value)
+            return JSONResponse(status_code=429, content={"detail": "Too many requests"}, headers=headers)
+        rate_headers = {
+            "X-RateLimit-Limit": str(RATE_LIMIT_PER_MINUTE),
+            "X-RateLimit-Remaining": str(value),
+        }
+
+    if request.method != "OPTIONS" and path.startswith("/api/v1/") and path not in PUBLIC_V1_PATHS:
+        auth_header = request.headers.get("authorization", "")
+        if not auth_header.lower().startswith("bearer "):
+            logger.warning("auth_missing", extra={
+                "event": "auth_missing", "request_id": request_id,
+                "client_ip": client_ip, "path": path, "method": request.method,
+            })
+            return JSONResponse(status_code=401, content={"detail": "Not authenticated"}, headers=base_headers)
+        token = auth_header.split(" ", 1)[1].strip()
+        try:
+            security.decode_token(token, "access")
+        except HTTPException as exc:
+            logger.warning("auth_invalid", extra={
+                "event": "auth_invalid", "request_id": request_id,
+                "client_ip": client_ip, "path": path, "method": request.method,
+            })
+            return JSONResponse(status_code=401, content={"detail": exc.detail}, headers=base_headers)
+
+    if API_KEY and path.startswith("/api/") and not path.startswith("/api/v1/") and path != "/api/health":
+        if request.headers.get("x-api-key") != API_KEY:
+            logger.warning("api_key_invalid", extra={
+                "event": "api_key_invalid", "request_id": request_id,
+                "client_ip": client_ip, "path": path, "method": request.method,
+            })
+            return JSONResponse(status_code=401, content={"detail": "Invalid or missing X-API-Key"}, headers=base_headers)
+
+    try:
+        response = await call_next(request)
+    except Exception:
+        logger.exception("unhandled_exception", extra={
+            "event": "unhandled_exception", "request_id": request_id,
+            "client_ip": client_ip, "path": path, "method": request.method,
+        })
+        raise
+
+    duration_ms = round((time.perf_counter() - started) * 1000, 2)
+    response.headers["X-Request-ID"] = request_id
+    for key, value in rate_headers.items():
+        response.headers[key] = value
+    logger.info("http_request", extra={
+        "event": "http_request", "request_id": request_id, "method": request.method,
+        "path": request.url.path, "status_code": response.status_code,
+        "duration_ms": duration_ms, "client_ip": client_ip,
+    })
+    return response
+
+
 app.include_router(api_v1.router)
 
 # Ensure static folder exists
@@ -62,6 +212,34 @@ def get_db():
     finally:
         db.close()
 
+
+@app.get("/api/health")
+def health_check(db: Session = Depends(get_db)):
+    """健康检查：数据库连通性、运行时长、模型缓存与结果 schema 版本。"""
+    db_ok = True
+    db_error = None
+    try:
+        db.execute(text("SELECT 1"))
+    except Exception as exc:
+        db_ok = False
+        db_error = str(exc)
+    payload = {
+        "status": "ok" if db_ok else "unhealthy",
+        "timestamp": datetime.datetime.utcnow().isoformat(timespec="seconds") + "Z",
+        "uptime_seconds": round(time.time() - APP_STARTED_AT, 2),
+        "database": {
+            "status": "ok" if db_ok else "error",
+            "backend": "sqlite" if database.DATABASE_URL.startswith("sqlite") else "external",
+        },
+        "model_cache_exists": os.path.exists(MODEL_CACHE_PATH),
+        "analysis_result_schema_version": ANALYSIS_RESULT_SCHEMA_VERSION,
+    }
+    if not db_ok:
+        payload["database"]["error"] = db_error
+        return JSONResponse(status_code=503, content=payload)
+    return payload
+
+
 class TrafficFlow(BaseModel):
     src_ip: str
     dst_ip: str
@@ -71,6 +249,11 @@ class TrafficFlow(BaseModel):
     duration: float
     orig_bytes: int
     resp_bytes: int
+
+
+class TrafficBulkRequest(BaseModel):
+    flows: list[TrafficFlow] = Field(default_factory=list)
+
 
 @app.get("/", response_class=HTMLResponse)
 async def read_index():
@@ -91,12 +274,60 @@ def receive_traffic(flow: TrafficFlow, db: Session = Depends(get_db)):
             db.add(device)
         device.last_seen = datetime.datetime.utcnow()
         if ip == flow.src_ip:
-            device.out_degree += 1
+            device.out_degree = (device.out_degree or 0) + 1
         if ip == flow.dst_ip:
-            device.in_degree += 1
+            device.in_degree = (device.in_degree or 0) + 1
 
     db.commit()
     return {"status": "Flow recorded successfully"}
+
+
+@app.post("/api/traffic/bulk")
+def receive_traffic_bulk(req: TrafficBulkRequest, db: Session = Depends(get_db)):
+    """批量写入流量：单事务落库并合并更新设备入/出度。"""
+    flows = req.flows or []
+    if not flows:
+        raise HTTPException(status_code=400, detail="flows must not be empty")
+    if len(flows) > BULK_TRAFFIC_MAX:
+        raise HTTPException(status_code=413, detail=f"too many flows (max {BULK_TRAFFIC_MAX})")
+
+    now = datetime.datetime.utcnow()
+    out_counts = {}
+    in_counts = {}
+    ips = set()
+    rows = []
+    for flow in flows:
+        rows.append(database.TrafficLog(**flow.model_dump()))
+        out_counts[flow.src_ip] = out_counts.get(flow.src_ip, 0) + 1
+        in_counts[flow.dst_ip] = in_counts.get(flow.dst_ip, 0) + 1
+        ips.add(flow.src_ip)
+        ips.add(flow.dst_ip)
+
+    db.add_all(rows)
+    existing = {}
+    ip_list = list(ips)
+    for i in range(0, len(ip_list), 500):
+        chunk = ip_list[i:i + 500]
+        for device in db.query(database.DeviceNode).filter(
+            database.DeviceNode.ip_address.in_(chunk)
+        ).all():
+            existing[device.ip_address] = device
+    for ip in ip_list:
+        device = existing.get(ip)
+        if not device:
+            device = database.DeviceNode(ip_address=ip)
+            db.add(device)
+            existing[ip] = device
+        device.last_seen = now
+        device.out_degree = (device.out_degree or 0) + out_counts.get(ip, 0)
+        device.in_degree = (device.in_degree or 0) + in_counts.get(ip, 0)
+
+    db.commit()
+    logger.info("traffic_bulk_inserted", extra={
+        "event": "traffic_bulk_inserted", "inserted": len(rows),
+        "unique_ips": len(ips),
+    })
+    return {"status": "success", "inserted": len(rows)}
 
 @app.get("/api/dashboard_stats")
 def get_dashboard_stats(db: Session = Depends(get_db)):
@@ -128,6 +359,24 @@ def get_dashboard_stats(db: Session = Depends(get_db)):
             } for alert in recent_alerts
         ]
     }
+
+def load_analysis_result(path: str):
+    """读取并校验 analysis_result.json，返回 (payload, error_message)。"""
+    if not os.path.exists(path):
+        return None, "result file not found"
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            payload = json.load(f)
+    except Exception as exc:
+        return None, f"invalid JSON: {exc}"
+    if not isinstance(payload, dict):
+        return None, "invalid payload root"
+    version = payload.get("schema_version")
+    if version != ANALYSIS_RESULT_SCHEMA_VERSION:
+        return None, (f"schema_version mismatch: got {version!r}, "
+                      f"expected {ANALYSIS_RESULT_SCHEMA_VERSION}")
+    return payload, None
+
 
 @app.post("/api/run_analysis")
 def trigger_analysis(db: Session = Depends(get_db)):
@@ -187,8 +436,15 @@ def _run_analysis_impl(db: Session):
                 output_log += "\n[WARNINGS/ERRORS]:\n" + "\n".join(filtered_err[-30:])
 
         if os.path.exists(RESULT_JSON):
-            with open(RESULT_JSON, "r", encoding="utf-8") as f:
-                payload = json.load(f)
+            payload, schema_error = load_analysis_result(RESULT_JSON)
+            if schema_error:
+                output_log += f"\n[!] analysis_result 校验失败: {schema_error}\n"
+                logger.warning("analysis_result_schema_invalid", extra={
+                    "event": "analysis_result_schema_invalid",
+                    "error": schema_error,
+                    "expected_version": ANALYSIS_RESULT_SCHEMA_VERSION,
+                })
+                payload = None
     except Exception as e:
         output_log += f"\n[-] Failed to execute GraphSAGE backend: {str(e)}"
 

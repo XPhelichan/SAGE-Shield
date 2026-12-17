@@ -71,6 +71,7 @@ EPOCHS = 120
 HIDDEN = 32
 EMB_DIM = 32
 SEED = 42
+RESULT_SCHEMA_VERSION = 1
 
 
 # ────────────────────────────────────────────────────────────────
@@ -518,6 +519,9 @@ def infer_live(model, norm_stats, db_path, epochs=40, lr=0.005):
     if nodes is None:
         return [], {"reason": "实时库为空（尚无入库流量）", "nodes": 0, "edges": 0}, None
 
+    # 域自适应微调阶段启用 Dropout，固定随机种子保证同一场景结果可复现
+    torch.manual_seed(SEED)
+    np.random.seed(SEED)
     (live_ips, x, edge_index, src, dst, e_feat,
      out_deg, in_deg, stats, y_edge, attackers) = derive_live_labels(nodes, edges, chains)
 
@@ -631,6 +635,7 @@ def main():
     EPOCHS = args.epochs
 
     payload = {
+        "schema_version": RESULT_SCHEMA_VERSION,
         "has_torch": HAS_TORCH,
         "torch_error": TORCH_IMPORT_ERROR,
         "trained": False,

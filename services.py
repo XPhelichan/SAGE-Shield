@@ -1,10 +1,12 @@
 """业务服务层：模拟网关、审批状态机、风险分级隔离、审计/通知与定时任务。"""
 import datetime
 import hashlib
+import logging
 import os
 import secrets
 import string
 import threading
+import time
 import traceback
 
 import database
@@ -13,6 +15,9 @@ APPROVAL_TIMEOUT_MINUTES = int(os.environ.get("SAGE_APPROVAL_TIMEOUT_MINUTES", "
 MEDIUM_COUNTDOWN_SECONDS = int(os.environ.get("SAGE_MEDIUM_COUNTDOWN_SECONDS", "60"))
 RELEASE_COOLDOWN_SECONDS = int(os.environ.get("SAGE_RELEASE_COOLDOWN_SECONDS", "60"))
 SCHEDULER_INTERVAL_SECONDS = float(os.environ.get("SAGE_SCHEDULER_INTERVAL_SECONDS", "1"))
+TRAFFIC_ARCHIVE_INTERVAL_SECONDS = float(os.environ.get("SAGE_TRAFFIC_ARCHIVE_INTERVAL_SECONDS", "3600"))
+
+logger = logging.getLogger("sage_shield")
 
 
 def utcnow() -> datetime.datetime:
@@ -641,12 +646,22 @@ def process_due_tasks(db=None):
 
 _scheduler_thread = None
 _scheduler_stop = threading.Event()
+_last_archive_at = 0.0
 
 
 def _scheduler_loop():
+    global _last_archive_at
     while not _scheduler_stop.is_set():
         try:
             process_due_tasks()
+            now_mono = time.monotonic()
+            if now_mono - _last_archive_at >= TRAFFIC_ARCHIVE_INTERVAL_SECONDS:
+                summary = database.archive_and_purge_traffic()
+                if summary.get("archived_rows"):
+                    logger.info("traffic_archive_completed", extra={
+                        "event": "traffic_archive_completed", **summary,
+                    })
+                _last_archive_at = now_mono
         except Exception:
             traceback.print_exc()
         _scheduler_stop.wait(SCHEDULER_INTERVAL_SECONDS)
