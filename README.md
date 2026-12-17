@@ -284,6 +284,22 @@ python -c "import torch, torch_geometric; print(torch.__version__)"
 **Q5：Windows 控制台日志中文乱码。**
 只是终端代码页问题（`chcp 65001` 可切换），浏览器页面与接口返回均为 UTF-8，不受影响。
 
+**Q6：拉了新代码，旧库报 `no such column: attack_chains.source`。**
+`attack_chains` 新增了 `source`/`confidence` 两列（区分注入链与模型推导链）。
+旧库是 `Base.metadata.create_all()` 建的，没有 `alembic_version` 表，直接 `upgrade`
+会报 `table attack_chains already exists`，所以先 stamp 再升级（保留已有数据）：
+
+```powershell
+python -m alembic current                  # 已迁移会显示 8f1c2d3a4b5c (head)，则无需再执行
+python -m alembic stamp 424bcce24db7       # 仅当上一句没有输出（未纳管）时执行
+python -m alembic upgrade head
+```
+
+注意：`stamp` 会把版本指针写回初始 revision，已经迁移过的库不要再执行，
+否则 `upgrade` 会因列已存在而报 `duplicate column name`。
+
+若想彻底重来，删掉 `iot_security.db` 重启即可（表会按新 schema 重建）。
+
 ---
 
 ## 十、后续开发指引
