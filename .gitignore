@@ -14,12 +14,15 @@ iot_security.db-wal
 iot_security.db-shm
 analysis_result.json
 model_cache.pt
+model_registry/
 archives/
 *.log
 
 # 场景生成器导出的 CSV 镜像：每次「注入数据集」都会整体重写，
 # 提交进来会让工作区一直是 dirty 状态。目录本身用 .gitkeep 保留。
 iot_graph_data/mock/*.csv
+# M-23 多 capture 训练集（≥50 万条边，体积大，由脚本按需生成）
+iot_graph_data/multi/
 
 # ── IDE / 系统 ──────────────────────────────────────────
 .idea/

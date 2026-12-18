@@ -25,10 +25,12 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = database.DB_PATH
 RESULT_JSON = os.path.join(BASE_DIR, "analysis_result.json")
 MODEL_CACHE_PATH = os.path.join(BASE_DIR, "model_cache.pt")
+MODEL_REGISTRY_DIR = os.path.join(BASE_DIR, "model_registry")
 _analysis_lock = threading.Lock()
+_inference_cache = {}
 APP_STARTED_AT = time.time()
 
-ANALYSIS_RESULT_SCHEMA_VERSION = 2
+ANALYSIS_RESULT_SCHEMA_VERSION = 3
 RATE_LIMIT_PER_MINUTE = int(os.environ.get("SAGE_RATE_LIMIT_PER_MINUTE", "300"))
 RATE_LIMIT_WINDOW_SECONDS = float(os.environ.get("SAGE_RATE_LIMIT_WINDOW_SECONDS", "60"))
 BULK_TRAFFIC_MAX = int(os.environ.get("SAGE_BULK_TRAFFIC_MAX", "1000"))
@@ -213,6 +215,19 @@ def get_db():
         db.close()
 
 
+def _latest_model_version():
+    """读取模型版本仓库 manifest 的 latest 字段（不依赖 torch）。"""
+    manifest_path = os.path.join(MODEL_REGISTRY_DIR, "manifest.json")
+    try:
+        with open(manifest_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            return data.get("latest")
+    except Exception:
+        pass
+    return None
+
+
 @app.get("/api/health")
 def health_check(db: Session = Depends(get_db)):
     """健康检查：数据库连通性、运行时长、模型缓存与结果 schema 版本。"""
@@ -232,6 +247,7 @@ def health_check(db: Session = Depends(get_db)):
             "backend": "sqlite" if database.DATABASE_URL.startswith("sqlite") else "external",
         },
         "model_cache_exists": os.path.exists(MODEL_CACHE_PATH),
+        "model_version": _latest_model_version(),
         "analysis_result_schema_version": ANALYSIS_RESULT_SCHEMA_VERSION,
     }
     if not db_ok:
@@ -397,6 +413,210 @@ def trigger_analysis(db: Session = Depends(get_db)):
         _analysis_lock.release()
 
 
+# ── 攻击链重建算法（M-22）──────────────────────────────────────
+# 端口风险：高危服务端口（易被横向移动 / 爆破利用）
+_RISKY_PORTS = {
+    21, 22, 23, 25, 135, 139, 445, 993, 995, 1433, 161, 1900,
+    2323, 3306, 3389, 5555, 5900, 6379, 7547, 8080, 8443,
+}
+_MEDIUM_PORTS = {53, 80, 443}
+
+
+def _step_attack_type(dst_port, step_order):
+    try:
+        port = int(dst_port or 0)
+    except (TypeError, ValueError):
+        port = 0
+    if port in (21, 22, 23, 2323, 7547):
+        return "Initial Access: 弱口令 / 默认凭据爆破"
+    if port in (137, 139, 445):
+        return "Lateral Movement: SMB 横向扩散"
+    if port in (53, 5353):
+        return "Exfiltration: DNS 隧道外传"
+    if port in (1433, 3306, 5432, 6379):
+        return "Collection: 数据库拖库"
+    if port in (3389, 5900):
+        return "Lateral Movement: 远程桌面接管"
+    if port in (443, 8443) and step_order > 1:
+        return "Command & Control: 加密外联"
+    if port in (80, 8000):
+        return "Execution: 载荷下载"
+    return "Lateral Movement: 可疑连接"
+
+
+def _edge_risk_score(dst_port, duration, orig_bytes):
+    """单条流的攻击风险分（0~1）：端口风险 + 扫描型流量特征。"""
+    try:
+        port = int(dst_port or 0)
+    except (TypeError, ValueError):
+        port = 0
+    if port in _RISKY_PORTS:
+        score = 0.6
+    elif port in _MEDIUM_PORTS:
+        score = 0.3
+    else:
+        score = 0.4
+    if float(duration or 0.0) < 0.5 and int(orig_bytes or 0) < 200:
+        score += 0.35
+    elif float(orig_bytes or 0) <= 0 and float(duration or 0.0) < 0.1:
+        score += 0.2
+    return round(min(score, 1.0), 4)
+
+
+def reconstruct_attack_chains(db: Session, seed_ips=None, max_depth=5, max_chains=5,
+                              min_step_score=0.25, time_window_minutes=180):
+    """从流量日志 + 告警种子重建多跳攻击链（M-22）。
+
+    与 vm_main_remote.infer_attack_chains 的区别：
+      · 直接读取数据库里的 traffic_logs（不依赖模型边概率），
+        以「端口风险 + 扫描型流量特征」给每条流打分
+      · 从已告警设备出发，按时间非递减顺序在流图上做深度受限的 DFS
+      · 同一 (源, 目的) 的扫描突发先聚合成一条跳，再按置信度排序取 top 链
+    """
+    now_utc = datetime.datetime.utcnow()
+    query = db.query(database.TrafficLog)
+    if time_window_minutes and time_window_minutes > 0:
+        # 以库里最新一条流的时间为基准回溯窗口，避免场景生成器使用相对时间时误杀
+        latest = db.query(func.max(database.TrafficLog.timestamp)).scalar()
+        if latest is not None:
+            cutoff = latest - datetime.timedelta(minutes=time_window_minutes)
+            query = query.filter(database.TrafficLog.timestamp >= cutoff)
+    logs = query.order_by(database.TrafficLog.timestamp.asc(),
+                          database.TrafficLog.id.asc()).all()
+    if not logs:
+        return []
+
+    if seed_ips is None:
+        seed_ips = [row[0] for row in db.query(
+            database.ThreatAlert.malicious_ip).distinct().all()]
+    if not seed_ips:
+        seed_ips = [d.ip_address for d in db.query(database.DeviceNode).filter(
+            database.DeviceNode.is_malicious == True).all()]  # noqa: E712
+    seeds = [str(ip) for ip in seed_ips if ip]
+    if not seeds:
+        return []
+
+    # 聚合 (src, dst)：取最高风险流作为代表，记录最早时间与突发次数
+    hops = {}
+    for lg in logs:
+        src, dst = str(lg.src_ip), str(lg.dst_ip)
+        if src == dst:
+            continue
+        score = _edge_risk_score(lg.dst_port, lg.duration, lg.orig_bytes)
+        ts = lg.timestamp or now_utc
+        key = (src, dst)
+        entry = hops.get(key)
+        if entry is None:
+            hops[key] = {
+                "src": src, "dst": dst, "ts": ts, "score": score,
+                "dst_port": lg.dst_port, "proto": lg.proto, "count": 1,
+            }
+        else:
+            entry["count"] += 1
+            if ts < entry["ts"]:
+                entry["ts"] = ts
+            if score > entry["score"]:
+                entry["score"] = score
+                entry["dst_port"] = lg.dst_port
+                entry["proto"] = lg.proto
+
+    out_adj = {}
+    for hop in hops.values():
+        out_adj.setdefault(hop["src"], []).append(hop)
+    for src in out_adj:
+        out_adj[src].sort(key=lambda h: (-h["score"], h["ts"]))
+
+    chains = []
+    seen_paths = set()
+    for seed in seeds[:10]:
+        stack = [([], seed, None)]
+        while stack:
+            path, current, last_ts = stack.pop()
+            if len(path) >= max_depth:
+                continue
+            for hop in out_adj.get(current, []):
+                if hop["score"] < min_step_score:
+                    continue
+                if last_ts is not None and hop["ts"] < last_ts:
+                    continue
+                visited = [seed] + [p["dst"] for p in path]
+                if hop["dst"] in visited:
+                    continue
+                new_path = path + [hop]
+                key = tuple((h["src"], h["dst"]) for h in new_path)
+                if key not in seen_paths:
+                    seen_paths.add(key)
+                    chains.append((new_path, seed))
+                if len(new_path) < max_depth:
+                    stack.append((new_path, hop["dst"], hop["ts"]))
+
+    if not chains:
+        return []
+
+    def chain_confidence(path):
+        return float(sum(h["score"] for h in path)) / len(path)
+
+    chains.sort(key=lambda item: (len(item[0]), chain_confidence(item[0])), reverse=True)
+    top = chains[:max_chains]
+    top.sort(key=lambda item: chain_confidence(item[0]), reverse=True)
+
+    results = []
+    for rank, (path, seed) in enumerate(top, start=1):
+        steps = []
+        for order, hop in enumerate(path, start=1):
+            steps.append({
+                "step_order": order,
+                "attacker_ip": hop["src"],
+                "target_ip": hop["dst"],
+                "attack_type": _step_attack_type(hop["dst_port"], order),
+                "dst_port": int(hop["dst_port"] or 0),
+                "proto": hop["proto"],
+                "prob": round(float(hop["score"]), 4),
+                "burst_count": int(hop["count"]),
+                "timestamp": hop["ts"],
+            })
+        results.append({
+            "chain_name": f"重建链 #{rank}: {seed}",
+            "source": "inferred",
+            "derived_from": "app.attack_chain_reconstruction",
+            "confidence": round(chain_confidence(path), 4),
+            "steps": steps,
+        })
+    return results
+
+
+def store_inferred_chains(db: Session, chains):
+    """把重建/推导出的攻击链写入 attack_chains（source=inferred），返回步骤数。"""
+    now_utc = datetime.datetime.utcnow()
+    db.query(database.AttackChain).filter(
+        database.AttackChain.source == "inferred").delete(synchronize_session=False)
+    stored = 0
+    for chain in chains:
+        for step in chain.get("steps", []):
+            when = step.get("timestamp")
+            if isinstance(when, datetime.datetime):
+                ts_value = when
+            elif isinstance(when, (int, float)) and when > 0:
+                ts_value = datetime.datetime.utcfromtimestamp(float(when))
+                if ts_value.year < 2000:
+                    ts_value = now_utc
+            else:
+                ts_value = now_utc
+            db.add(database.AttackChain(
+                chain_name=chain.get("chain_name"),
+                step_order=int(step.get("step_order") or 0),
+                attacker_ip=step.get("attacker_ip"),
+                target_ip=step.get("target_ip"),
+                attack_type=step.get("attack_type"),
+                timestamp=ts_value,
+                source="inferred",
+                confidence=step.get("prob"),
+            ))
+            stored += 1
+    db.commit()
+    return stored
+
+
 def _run_analysis_impl(db: Session):
     script_path = os.path.join(BASE_DIR, "vm_main_remote.py")
     nodes_csv = os.path.join(BASE_DIR, "iot_graph_data", "nodes.csv")
@@ -424,7 +644,8 @@ def _run_analysis_impl(db: Session):
             [sys.executable, script_path,
              "--nodes", nodes_csv, "--edges", edges_csv,
              "--live-db", DB_PATH, "--result-json", RESULT_JSON,
-             "--checkpoint", MODEL_CACHE_PATH],
+             "--checkpoint", MODEL_CACHE_PATH,
+             "--model-dir", MODEL_REGISTRY_DIR],
             capture_output=True, text=True, timeout=300, env=env, cwd=BASE_DIR)
 
         output_log += proc.stdout or ""
@@ -529,39 +750,21 @@ def _run_analysis_impl(db: Session):
 
     db.commit()
 
-    # ── 模型推导的攻击链入库（M-11）────────────────────────────
-    # 与场景注入的 source=ground_truth 分开存：前者是"图上算出来的"，
+    # ── 攻击链重建（M-22）与入库 ─────────────────────────────
+    # 与场景注入的 source=ground_truth 分开存：前者是"从流量里重建出来的"，
     # 后者是"脚本铺进去的评测对照"，混在一起就会变成自证。
-    inferred = (payload.get("chains") or [])
+    flagged_ips = [ip for ip, _prob, _deg in flagged_rows]
+    inferred = []
     stored_chains = 0
     try:
-        db.query(database.AttackChain).filter(
-            database.AttackChain.source == "inferred").delete(synchronize_session=False)
-        for chain in inferred:
-            base_ts = None
-            for step in chain.get("steps", []):
-                ts_value = step.get("timestamp")
-                when = now_utc
-                if isinstance(ts_value, (int, float)) and ts_value > 0:
-                    when = datetime.datetime.utcfromtimestamp(float(ts_value))
-                    if when.year < 2000:  # 场景生成器用的是"相对现在"的时间
-                        when = now_utc
-                base_ts = base_ts or when
-                db.add(database.AttackChain(
-                    chain_name=chain.get("chain_name"),
-                    step_order=int(step.get("step_order") or 0),
-                    attacker_ip=step.get("attacker_ip"),
-                    target_ip=step.get("target_ip"),
-                    attack_type=step.get("attack_type"),
-                    timestamp=when,
-                    source="inferred",
-                    confidence=step.get("prob"),
-                ))
-                stored_chains += 1
-        db.commit()
-    except Exception as chain_exc:  # 链入库失败不能影响告警主流程
+        inferred = reconstruct_attack_chains(db, seed_ips=flagged_ips)
+        if not inferred:
+            # 兜底：DB 流量无法重建时退回模型侧推导链（payload["chains"]）
+            inferred = payload.get("chains") or []
+        stored_chains = store_inferred_chains(db, inferred)
+    except Exception as chain_exc:  # 链重建/入库失败不能影响告警主流程
         db.rollback()
-        output_log += f"[!] 推导攻击链入库失败: {chain_exc}\n"
+        output_log += f"[!] 攻击链重建/入库失败: {chain_exc}\n"
         logger.warning("inferred_chain_store_failed", extra={
             "event": "inferred_chain_store_failed", "error": str(chain_exc)})
 
@@ -625,7 +828,7 @@ def _run_analysis_impl(db: Session):
                            f"节点 {drift.get('node', 0):.2%} / 边 {drift.get('edge', 0):.2%}\n")
 
     if stored_chains:
-        output_log += (f"[+] 模型由图推导出 {len(inferred)} 条攻击链 / {stored_chains} 个步骤"
+        output_log += (f"[+] 攻击链重建: {len(inferred)} 条 / {stored_chains} 个步骤"
                        f"（source=inferred，与注入链分开存）\n")
 
     output_log += (f"[*] 告警判据: 出边恶意证据强度 ≥ {ALERT_PROB_THRESHOLD:.2f} 且 "
@@ -648,6 +851,9 @@ def _run_analysis_impl(db: Session):
         "model_output": output_log,
         "metrics": metrics,
         "extra": extra,
+        "unsupervised": payload.get("unsupervised") or {},
+        "baselines": payload.get("baselines") or {},
+        "explanations": (payload.get("live") or {}).get("explanations") or [],
         "live_metrics": live_metrics,
         "inferred_chains": len(inferred),
         "thresholds": {"prob": ALERT_PROB_THRESHOLD,
@@ -758,6 +964,155 @@ def get_attack_chains(db: Session = Depends(get_db)):
             "confidence": round(c.confidence, 4) if getattr(c, "confidence", None) else None,
         })
     return {"chains": result}
+
+
+class ReconstructRequest(BaseModel):
+    seed_ips: list[str] | None = None
+    max_depth: int = 5
+    max_chains: int = 5
+
+
+@app.post("/api/attack_chains/reconstruct")
+def reconstruct_chains_endpoint(req: ReconstructRequest | None = None,
+                                db: Session = Depends(get_db)):
+    """按需重建攻击链（M-22），并把结果写入 attack_chains(source=inferred)。"""
+    req = req or ReconstructRequest()
+    chains = reconstruct_attack_chains(db, seed_ips=req.seed_ips,
+                                       max_depth=req.max_depth,
+                                       max_chains=req.max_chains)
+    stored = store_inferred_chains(db, chains) if chains else 0
+    return {
+        "status": "success",
+        "chains": [
+            {
+                "chain_name": c["chain_name"],
+                "confidence": c["confidence"],
+                "derived_from": c["derived_from"],
+                "steps": [
+                    {k: (v.isoformat() if isinstance(v, datetime.datetime) else v)
+                     for k, v in step.items()}
+                    for step in c["steps"]
+                ],
+            }
+            for c in chains
+        ],
+        "stored_steps": stored,
+    }
+
+
+# ── M-19：在线推理（/api/predict）────────────────────────────
+class PredictRequest(BaseModel):
+    src_ip: str
+    dst_ip: str
+    src_port: int = 0
+    dst_port: int = 0
+    proto: str = "tcp"
+    duration: float = 0.0
+    orig_bytes: int = 0
+    resp_bytes: int = 0
+    timestamp: float | None = None
+
+
+def _get_inference_model():
+    """加载最新模型 bundle（优先版本仓库，其次 model_cache.pt），带 mtime 缓存。"""
+    import vm_main_remote as vmr
+    if not getattr(vmr, "HAS_TORCH", False):
+        raise RuntimeError(f"torch unavailable: {getattr(vmr, 'TORCH_IMPORT_ERROR', '')}")
+    import torch
+    bundle, path = vmr.load_model_version(MODEL_REGISTRY_DIR)
+    if bundle is None and os.path.exists(MODEL_CACHE_PATH):
+        bundle = torch.load(MODEL_CACHE_PATH, map_location="cpu", weights_only=False)
+        path = MODEL_CACHE_PATH
+    if bundle is None:
+        return None, None, None
+    try:
+        mtime = os.path.getmtime(path)
+    except OSError:
+        mtime = None
+    key = (path, mtime)
+    if _inference_cache.get("key") != key:
+        norm_stats = bundle.get("norm_stats") or {}
+        node_in = int(bundle.get("node_in") or len(norm_stats["node"]["median"]))
+        edge_in = int(bundle.get("edge_in") or len(norm_stats["edge"]["median"]))
+        model = vmr.HomeSAGEEdge(node_in=node_in, edge_in=edge_in)
+        model.load_state_dict(bundle["state_dict"])
+        model.eval()
+        _inference_cache.update({"key": key, "model": model,
+                                 "bundle": bundle, "path": path})
+    return _inference_cache["model"], _inference_cache["bundle"], _inference_cache["path"]
+
+
+@app.post("/api/predict")
+def predict_flow(req: PredictRequest, db: Session = Depends(get_db)):
+    """单条流在线推理（M-19）：返回原始/校准概率与特征级解释。"""
+    try:
+        import pandas as pd
+        import vm_main_remote as vmr
+        model, bundle, path = _get_inference_model()
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"model runtime unavailable: {exc}")
+    if model is None:
+        raise HTTPException(status_code=503,
+                            detail="no trained model available; run /api/run_analysis first")
+
+    # 用库里最近的流量 + 本次请求流构建实时图，保证节点特征口径与训练/推理一致
+    logs = db.query(database.TrafficLog).order_by(
+        database.TrafficLog.id.desc()).limit(2000).all()
+    epoch = datetime.datetime(1970, 1, 1)
+
+    def _to_epoch(value):
+        if isinstance(value, datetime.datetime):
+            return (value - epoch).total_seconds()
+        return float(value or 0.0)
+
+    rows = []
+    for lg in reversed(logs):
+        rows.append({
+            "src_ip": lg.src_ip, "dst_ip": lg.dst_ip,
+            "src_port": lg.src_port, "dst_port": lg.dst_port,
+            "proto": lg.proto, "duration": lg.duration,
+            "orig_bytes": lg.orig_bytes, "resp_bytes": lg.resp_bytes,
+            "timestamp": _to_epoch(lg.timestamp),
+        })
+    req_row = req.model_dump()
+    req_row["timestamp"] = (
+        float(req.timestamp) if req.timestamp is not None
+        else (datetime.datetime.utcnow() - epoch).total_seconds())
+    rows.append(req_row)
+    edges_df = pd.DataFrame(rows)
+
+    norm_stats = bundle.get("norm_stats") or {}
+    use_temporal = bool(norm_stats.get("temporal", False))
+    node_ips = sorted(set(edges_df["src_ip"]).union(set(edges_df["dst_ip"])))
+    graph = vmr.build_graph(node_ips, edges_df, use_temporal=use_temporal)
+    edge_index = len(graph["src"]) - 1
+    if edge_index < 0:
+        raise HTTPException(status_code=400, detail="unable to build graph from request")
+    scored = vmr.score_edge(model, norm_stats, graph, edge_index)
+
+    prob = float(scored["calibrated_prob"])
+    threshold = ALERT_PROB_THRESHOLD
+    if prob >= max(0.8, threshold):
+        risk = "high"
+    elif prob >= threshold:
+        risk = "medium"
+    else:
+        risk = "low"
+    return {
+        "model_version": bundle.get("version"),
+        "model_path": os.path.basename(path) if path else None,
+        "model_schema_version": bundle.get("schema_version"),
+        "src_ip": req.src_ip,
+        "dst_ip": req.dst_ip,
+        "prob": scored["prob"],
+        "calibrated_prob": scored["calibrated_prob"],
+        "temperature": scored["temperature"],
+        "prediction": "malicious" if prob >= threshold else "benign",
+        "risk_level": risk,
+        "threshold": threshold,
+        "explanation": scored.get("explanation"),
+    }
+
 
 @app.get("/api/logs")
 def get_edge_logs(db: Session = Depends(get_db)):

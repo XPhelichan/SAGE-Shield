@@ -117,6 +117,8 @@ SAGE-Shield/
 ├── vm_main.py                  # 兼容旧入口，仅转发到 vm_main_remote.main()
 ├── generate_attack_chains.py   # 四类攻击场景生成（流量 + 攻击链 + CSV 镜像导出）
 ├── parse_iot23_to_graph.py     # Zeek conn.log.labeled -> 图数据集（保留 ts + 图语义元数据）
+├── hetero_graph.py             # 异构溯源图投影（host/process/socket/file 节点，M-12）
+├── build_multi_capture_dataset.py # 多 capture 训练集构建（目标 ≥50 万条边，M-23）
 ├── run_server.py               # 启动入口（固定工作目录 + 校验 uvicorn）
 ├── verify_system.py            # 端到端自检脚本（四场景 + 幂等性 + 判定链路）
 ├── mock_streamer.py            # 流量回放器：把 CSV 逐条 POST 到 /api/traffic，模拟实时流量
@@ -135,7 +137,8 @@ SAGE-Shield/
 ```
 
 **运行时自动生成、不入库的文件**：`iot_security.db`、`analysis_result.json`、
-`iot_graph_data/mock/*.csv`、`__pycache__/`。
+`model_cache.pt`、`model_registry/`、`iot_graph_data/mock/*.csv`、
+`iot_graph_data/multi/`、`__pycache__/`。
 
 ---
 
@@ -172,13 +175,17 @@ python run_server.py
 | 方法 | 路径 | 说明 |
 |------|------|------|
 | GET | `/` | 主页面 |
+| GET | `/api/health` | 健康检查（DB、uptime、模型缓存、最新模型版本、schema 版本） |
 | GET | `/api/dashboard_stats` | 大屏总览指标 |
 | POST | `/api/traffic` | 接收单条流量（`mock_streamer.py` 走这个接口） |
+| POST | `/api/traffic/bulk` | 批量写入流量（单事务，最多 1000 条） |
+| POST | `/api/predict` | 单条流在线推理（M-19）：返回原始/校准概率、风险等级与特征解释 |
 | POST | `/api/generate_data` | 注入场景，body `{"scenario":"mirai\|ransomware\|exfiltration\|darpa"}` |
 | POST | `/api/run_analysis` | 触发一次训练 + 推理 + 告警落库（耗时较长，前端已做等待态） |
 | GET | `/api/topology` | 拓扑图节点与边 |
 | GET | `/api/threat_types` | 告警按签名聚合（饼图） |
-| GET | `/api/attack_chains` | 攻击链步骤 |
+| GET | `/api/attack_chains` | 攻击链步骤（`source=ground_truth` 注入 / `inferred` 重建） |
+| POST | `/api/attack_chains/reconstruct` | 按需从流量日志重建攻击链（M-22） |
 | GET | `/api/logs` | 边缘侧日志流 |
 | GET | `/api/node_info/{ip}` | 单设备详情（3D 全息舱用） |
 | GET | `/api/dataset/{表名}` | SQL 观测页，表名 `DeviceNode`/`TrafficLog`/`ThreatAlert`/`AttackChain` |
@@ -209,33 +216,85 @@ python run_server.py
 节点分类根本训不动。数据集真正提供的标签是**每条连接流**的 `Malicious / Benign`，
 所以监督放在边级，节点恶意分由出边证据聚合得到（"谁在发恶意流量，谁就是攻击者"）。
 
-**特征**：12 维节点特征（出入度、字节均值、时长、端口发散度、TCP/UDP 占比、主机角色，
-重尾计数做 `log1p`）+ 17 维流量级特征（单流字节 / 时长 / 协议 + 12 个端口服务分桶
-one-hot）；数据带 `ts` 时再追加 4 维时间特征（到达间隔、10 秒突发量、时段 sin/cos）。
-端口是类别量，不做 `log1p` 连续化。训练图与实时图共用 `build_graph()` 同一实现。
+**特征**：
+- **节点（14 维）**：出入度、字节均值、时长、端口发散度、TCP/UDP 占比、主机角色
+  （内网 / 外网 / 网关）+ 目的端口熵、源端口熵（M-17）
+- **流量级（21 维；数据带 `ts` 时 30 维）**：单流字节 / 时长 / 协议 + 12 类端口服务
+  分桶 one-hot（M-06）+ 端口分段 one-hot（well-known / registered / ephemeral）与
+  端口稀有度（M-17）；带 `ts` 时追加 4 维基础时间特征（到达间隔、10 秒突发、时段
+  sin/cos，M-10）+ 5 维滑窗特征（60 秒源速率 / 同对速率、10s/60s 突发比、到达间隔
+  变异系数、周期性，M-16）
+- **归一化（M-05）**：只用训练集拟合 median/IQR，分母取 `max(IQR, std)` 防止稀疏
+  列 z 值爆炸，z 限幅 ±8；原始值越界比例作为 `feature_drift` 上报
+- 端口是类别量，不做 `log1p` 连续化；训练图与实时图共用 `build_graph()` 同一实现
 
 **链路**：
 
 ```text
 ① 静态训练   IoT-23 图 → 有向 GraphSAGE 编码器 + 边分类头 → 真实测试集指标
              · 切分：优先按时间；无 ts 时按主机分组（源隔离优先，源唯一则按受害主机分组）
-             · 早停：验证集 PR-AUC，patience=20
+             · 早停：验证集 PR-AUC（持平则用 0.5 阈值下的验证 F1 破平），patience=20
+             · 置信度校准：验证集拟合温度 T，报告测试集 ECE before/after（M-21）
+             · 附加评测（同一切分）：
+               - 跨主机归纳式切分 cross_host_inductive：未见主机不进训练子图（M-13）
+               - 无监督/开集分支：只用正常流拟合 AE 与 OneClassSVM（M-14）
+               - 基线对照：GBDT（LightGBM/HistGB）、纯 MLP、去边特征 GNN（M-15）
 ② 域自适应   当前场景流量图 + 攻击链派生的伪标签 → 直推式微调 40 epoch
              （这不是评测：留出集一致性只作参考，标签来自注入链，非独立真值）
 ③ 归纳推理   对实时库中每台设备打分：节点分 = 最强 3 条出边概率的均值（top-k 证据强度）
+             · 边级可解释性：关键流（梯度显著性 top 特征）与关键邻居（M-20）
 ④ 告警判定   证据强度 ≥ 阈值 且 出向连接 ≥ 下限
-⑤ 攻击链     source=ground_truth 是脚本注入的评测对照；
-             source=inferred 是模型由图分数 + 时间顺序推导出来的链
+⑤ 攻击链重建 app.py 从 traffic_logs + 告警种子按时间与端口风险重建（M-22）
+             source=ground_truth 是脚本注入的评测对照；source=inferred 是重建结果
+⑥ 模型版本   model_registry/manifest.json + model_<version>.pt（静态基准 + 适配版，M-18）
+             /api/predict 使用最新版本做单条流在线推理（M-19）
 ```
 
 同机参考指标（CPU，按受害主机分组切分，杜绝同主机泄漏）：
 
-Accuracy `0.9477` / Precision `0.9708` / Recall `0.9342` / F1 `0.9521` /
-FPR `0.0354` / ROC-AUC `0.9949` / PR-AUC `0.9959` / MCC `0.8953`
+| 评测 | 结果 |
+|------|------|
+| 静态基准（测试集 3000 条流） | Acc `1.0000` / F1 `1.0000` / PR-AUC `1.0000` / MCC `1.0000` / ECE `0.0278 → 0.0163` |
+| 跨主机归纳（1759 台未见主机，3000 条流） | Acc `0.9990` / F1 `0.9991` / PR-AUC `0.9999` / MCC `0.9979` |
+| 基线 GBDT（LightGBM 兼容） | F1 `1.0000` / PR-AUC `1.0000` |
+| 基线 纯 MLP（无图结构） | F1 `0.9988` / PR-AUC `1.0000` |
+| 基线 去边特征 GNN | F1 `0.9475` / PR-AUC `0.9330` |
+| 无监督开集 AE / OC-SVM | PR-AUC `0.7529` / `0.7225` |
 
-> 早期版本的 `F1 ≈ 0.99` 来自「按边随机切分」：同一台被控主机既有边在训练集、
-> 又有边在测试集，模型只要记住那台主机就能刷分。改成主机分组切分后指标回落到
-> 真实水平，这才是跨主机泛化能力的可信读数。
+> 说明：IoT-23 样本只有一台扫描源，加入端口熵 / 稀有度后静态指标接近上限，
+> 这是数据集本身容易而非模型万能；跨主机归纳与实时留出集更接近真实泛化水平。
+> 早期版本的 `F1 ≈ 0.99` 来自「按边随机切分」（同一主机跨集泄漏），已修正为
+> 主机分组切分；实时场景由直推式微调适配后命中 3/3/1/3 台设备。
+
+**异构溯源图投影（M-12）**：
+
+```bash
+python parse_iot23_to_graph.py --input conn.log.labeled --out-dir iot_graph_data --emit-hetero
+# 产出 hetero_nodes.csv（host / process / socket / file）与 hetero_edges.csv
+# host / socket 来自真实四元组；process / file 由端口与服务语义推断（inferred=1）
+```
+
+**多 capture 训练集（M-23，目标 ≥50 万条边）**：
+
+```bash
+python build_multi_capture_dataset.py --captures captures/*/conn.log.labeled \
+    --out-dir iot_graph_data/multi --min-edges 500000 --allow-synthetic
+```
+
+真实 capture 不足时用真实模板做确定性合成（`synthetic=1`），`graph_meta.json`
+如实记录 `real_edges / synthetic_edges` 比例；不传 `--allow-synthetic` 则如实报告未达标。
+
+**模型版本与在线推理（M-18 / M-19）**：
+
+```bash
+python vm_main_remote.py --list-models    # 查看 model_registry/manifest.json
+```
+
+```bash
+curl -X POST http://127.0.0.1:8001/api/predict -H "Content-Type: application/json" \
+  -d '{"src_ip":"185.11.23.4","dst_ip":"192.168.1.101","dst_port":23,"proto":"tcp","duration":0.1,"orig_bytes":30,"resp_bytes":0}'
+# -> prob / calibrated_prob / prediction / risk_level / explanation.top_features
+```
 
 ---
 
