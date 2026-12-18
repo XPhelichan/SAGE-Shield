@@ -21,7 +21,8 @@ logger = logging.getLogger("sage_shield")
 
 
 def utcnow() -> datetime.datetime:
-    return datetime.datetime.utcnow()
+    """朴素 UTC 时间（与库内 DateTime 列口径一致，替代已弃用的 utcnow()）。"""
+    return datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
 
 
 # ── 审计 / 通知 ────────────────────────────────────────────────

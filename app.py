@@ -30,6 +30,11 @@ _analysis_lock = threading.Lock()
 _inference_cache = {}
 APP_STARTED_AT = time.time()
 
+
+def _utcnow():
+    """朴素 UTC 时间（与库内 DateTime 列口径一致，替代已弃用的 utcnow()）。"""
+    return datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+
 ANALYSIS_RESULT_SCHEMA_VERSION = 3
 RATE_LIMIT_PER_MINUTE = int(os.environ.get("SAGE_RATE_LIMIT_PER_MINUTE", "300"))
 RATE_LIMIT_WINDOW_SECONDS = float(os.environ.get("SAGE_RATE_LIMIT_WINDOW_SECONDS", "60"))
@@ -56,7 +61,7 @@ class JsonFormatter(logging.Formatter):
 
     def format(self, record):
         payload = {
-            "timestamp": datetime.datetime.utcnow().isoformat(timespec="milliseconds") + "Z",
+            "timestamp": _utcnow().isoformat(timespec="milliseconds") + "Z",
             "level": record.levelname,
             "logger": record.name,
             "message": record.getMessage(),
@@ -240,7 +245,7 @@ def health_check(db: Session = Depends(get_db)):
         db_error = str(exc)
     payload = {
         "status": "ok" if db_ok else "unhealthy",
-        "timestamp": datetime.datetime.utcnow().isoformat(timespec="seconds") + "Z",
+        "timestamp": _utcnow().isoformat(timespec="seconds") + "Z",
         "uptime_seconds": round(time.time() - APP_STARTED_AT, 2),
         "database": {
             "status": "ok" if db_ok else "error",
@@ -288,7 +293,7 @@ def receive_traffic(flow: TrafficFlow, db: Session = Depends(get_db)):
         if not device:
             device = database.DeviceNode(ip_address=ip)
             db.add(device)
-        device.last_seen = datetime.datetime.utcnow()
+        device.last_seen = _utcnow()
         if ip == flow.src_ip:
             device.out_degree = (device.out_degree or 0) + 1
         if ip == flow.dst_ip:
@@ -307,7 +312,7 @@ def receive_traffic_bulk(req: TrafficBulkRequest, db: Session = Depends(get_db))
     if len(flows) > BULK_TRAFFIC_MAX:
         raise HTTPException(status_code=413, detail=f"too many flows (max {BULK_TRAFFIC_MAX})")
 
-    now = datetime.datetime.utcnow()
+    now = _utcnow()
     out_counts = {}
     in_counts = {}
     ips = set()
@@ -474,7 +479,7 @@ def reconstruct_attack_chains(db: Session, seed_ips=None, max_depth=5, max_chain
       · 从已告警设备出发，按时间非递减顺序在流图上做深度受限的 DFS
       · 同一 (源, 目的) 的扫描突发先聚合成一条跳，再按置信度排序取 top 链
     """
-    now_utc = datetime.datetime.utcnow()
+    now_utc = _utcnow()
     query = db.query(database.TrafficLog)
     if time_window_minutes and time_window_minutes > 0:
         # 以库里最新一条流的时间为基准回溯窗口，避免场景生成器使用相对时间时误杀
@@ -592,7 +597,7 @@ def reconstruct_attack_chains(db: Session, seed_ips=None, max_depth=5, max_chain
 
 def store_inferred_chains(db: Session, chains):
     """把重建/推导出的攻击链写入 attack_chains（source=inferred），返回步骤数。"""
-    now_utc = datetime.datetime.utcnow()
+    now_utc = _utcnow()
     db.query(database.AttackChain).filter(
         database.AttackChain.source == "inferred").delete(synchronize_session=False)
     stored = 0
@@ -602,7 +607,8 @@ def store_inferred_chains(db: Session, chains):
             if isinstance(when, datetime.datetime):
                 ts_value = when
             elif isinstance(when, (int, float)) and when > 0:
-                ts_value = datetime.datetime.utcfromtimestamp(float(when))
+                ts_value = datetime.datetime.fromtimestamp(
+                    float(when), datetime.timezone.utc).replace(tzinfo=None)
                 if ts_value.year < 2000:
                     ts_value = now_utc
             else:
@@ -700,7 +706,7 @@ def _run_analysis_impl(db: Session):
     updated_alerts = 0
     flagged_rows = []
     cleared = 0
-    now_utc = datetime.datetime.utcnow()
+    now_utc = _utcnow()
 
     for item in live_nodes:
         ip = item.get("ip")
@@ -1019,17 +1025,43 @@ class PredictRequest(BaseModel):
     timestamp: float | None = None
 
 
+def _resolve_inference_source():
+    """确定当前应使用的模型文件（优先版本仓库 latest，其次 model_cache.pt），不加载权重。"""
+    manifest_path = os.path.join(MODEL_REGISTRY_DIR, "manifest.json")
+    try:
+        with open(manifest_path, "r", encoding="utf-8") as f:
+            manifest = json.load(f)
+        if isinstance(manifest, dict):
+            versions = manifest.get("versions") or []
+            latest = manifest.get("latest")
+            entry = next((e for e in versions if e.get("version") == latest), None)
+            if entry is None and versions:
+                entry = versions[0]
+            if entry:
+                path = os.path.join(
+                    MODEL_REGISTRY_DIR,
+                    entry.get("file") or f"model_{entry.get('version')}.pt")
+                if os.path.exists(path):
+                    return path
+    except Exception:
+        pass
+    if os.path.exists(MODEL_CACHE_PATH):
+        return MODEL_CACHE_PATH
+    return None
+
+
 def _get_inference_model():
-    """加载最新模型 bundle（优先版本仓库，其次 model_cache.pt），带 mtime 缓存。"""
+    """加载最新模型 bundle（优先版本仓库，其次 model_cache.pt），按 (路径, mtime) 缓存。
+
+    缓存命中时不再读盘：先由 manifest / 文件状态解析路径并比对 mtime，
+    只有路径或 mtime 变化时才 torch.load。
+    """
     import vm_main_remote as vmr
     if not getattr(vmr, "HAS_TORCH", False):
         raise RuntimeError(f"torch unavailable: {getattr(vmr, 'TORCH_IMPORT_ERROR', '')}")
     import torch
-    bundle, path = vmr.load_model_version(MODEL_REGISTRY_DIR)
-    if bundle is None and os.path.exists(MODEL_CACHE_PATH):
-        bundle = torch.load(MODEL_CACHE_PATH, map_location="cpu", weights_only=False)
-        path = MODEL_CACHE_PATH
-    if bundle is None:
+    path = _resolve_inference_source()
+    if path is None:
         return None, None, None
     try:
         mtime = os.path.getmtime(path)
@@ -1037,6 +1069,19 @@ def _get_inference_model():
         mtime = None
     key = (path, mtime)
     if _inference_cache.get("key") != key:
+        try:
+            bundle = torch.load(path, map_location="cpu", weights_only=False)
+        except Exception:
+            # 版本仓库文件损坏时回退到 model_cache.pt
+            if path == MODEL_CACHE_PATH or not os.path.exists(MODEL_CACHE_PATH):
+                raise
+            path = MODEL_CACHE_PATH
+            try:
+                mtime = os.path.getmtime(path)
+            except OSError:
+                mtime = None
+            key = (path, mtime)
+            bundle = torch.load(path, map_location="cpu", weights_only=False)
         norm_stats = bundle.get("norm_stats") or {}
         node_in = int(bundle.get("node_in") or len(norm_stats["node"]["median"]))
         edge_in = int(bundle.get("edge_in") or len(norm_stats["edge"]["median"]))
@@ -1083,7 +1128,7 @@ def predict_flow(req: PredictRequest, db: Session = Depends(get_db)):
     req_row = req.model_dump()
     req_row["timestamp"] = (
         float(req.timestamp) if req.timestamp is not None
-        else (datetime.datetime.utcnow() - epoch).total_seconds())
+        else (_utcnow() - epoch).total_seconds())
     rows.append(req_row)
     edges_df = pd.DataFrame(rows)
 

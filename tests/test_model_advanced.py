@@ -375,7 +375,8 @@ def test_m22_attack_chain_reconstruction():
     db = database.SessionLocal()
     test_ips = ["10.1.0.9", "10.1.0.10", "10.1.0.11", "203.0.113.9",
                 "10.1.0.20", "10.1.0.21"]
-    base = datetime.datetime.utcnow() - datetime.timedelta(minutes=10)
+    base = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None) \
+        - datetime.timedelta(minutes=10)
     try:
         db.query(database.TrafficLog).filter(
             database.TrafficLog.src_ip.in_(test_ips)).delete(synchronize_session=False)

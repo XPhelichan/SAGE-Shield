@@ -166,14 +166,23 @@ def collect_capture_paths(inputs):
     return unique
 
 
+def _capture_name(path):
+    """capture 名称：泛化文件名（conn.log.labeled 等）用所在目录名，具名文件用文件名。"""
+    base = os.path.basename(path)
+    if base in ("conn.log.labeled", "conn.log") or base.endswith(".log.labeled"):
+        return os.path.basename(os.path.dirname(path)) or base
+    return base
+
+
 def parse_many(paths, limit_per_file=0):
-    """多 capture 合并解析（M-23），记录里带 capture 文件名。"""
+    """多 capture 合并解析（M-23），记录里带 capture 名。"""
     for path in paths:
         count = 0
+        capture = _capture_name(path)
         for rec in parse_conn_log(path):
             if limit_per_file and count >= limit_per_file:
                 break
-            rec["capture"] = os.path.basename(os.path.dirname(path)) or os.path.basename(path)
+            rec["capture"] = capture
             yield rec
             count += 1
 
@@ -434,7 +443,7 @@ def build_multi_capture_dataset(inputs, out_dir, min_edges=500000,
         "temporal": True,
         "label_mode": label_mode,
         "multi_capture": True,
-        "captures": [os.path.basename(p) for p in paths],
+        "captures": [_capture_name(p) for p in paths],
         "min_edges": int(min_edges),
         "meets_min_edges": bool(total_edges >= int(min_edges)),
         "synthetic_augmented": bool(synthetic_edges > 0),

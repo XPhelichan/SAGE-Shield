@@ -335,7 +335,7 @@ def _auth_payload(user: database.User):
 
 
 def _now():
-    return datetime.datetime.utcnow()
+    return datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
 
 
 # ── 认证 ────────────────────────────────────────────────────────

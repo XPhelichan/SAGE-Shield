@@ -146,7 +146,7 @@ def test_analysis_result_schema_version_validation(tmp_path):
 def test_traffic_retention_archive_and_purge(tmp_path):
     db = database.SessionLocal()
     try:
-        now = datetime.datetime.utcnow()
+        now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
         old_ts = now - datetime.timedelta(days=10)
         for i in range(2):
             db.add(database.TrafficLog(

@@ -103,7 +103,8 @@ def generate_chains(scenario="mirai", seed=None):
     benign_ips = [n["ip"] for n in nodes
                   if (n["ip"].startswith("192") or n["ip"].startswith("10.0"))
                   and n["ip"] not in attackers]
-    now = datetime.datetime.utcnow() - datetime.timedelta(hours=2)
+    now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None) \
+        - datetime.timedelta(hours=2)
     
     for _ in range(320):
         if len(benign_ips) < 2: break

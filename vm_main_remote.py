@@ -891,7 +891,9 @@ def fit_temperature(logits, y_true):
     if logits.ndim != 2 or len(y_true) == 0 or len(np.unique(y_true)) < 2:
         return 1.0
     best_t, best_nll = 1.0, float("inf")
-    for t in np.linspace(0.5, 10.0, 96):
+    # 对数等距网格覆盖更宽的低温区间（0.05~10）：验证集完全可分时最优点会靠近
+    # 下界，旧网格 0.5 起步会直接饱和在边界上
+    for t in np.geomspace(0.05, 10.0, 120):
         probs = _softmax_np(logits / t)[:, 1]
         probs = np.clip(probs, 1e-12, 1 - 1e-12)
         nll = float(-np.mean(y_true * np.log(probs) + (1 - y_true) * np.log(1 - probs)))
@@ -2087,6 +2089,8 @@ def save_model_version(registry_dir, model, data_sig, metrics, norm_stats, extra
         "edge_in": bundle["edge_in"],
         "metrics": {k: metrics.get(k) for k in
                     ("accuracy", "precision", "recall", "f1", "pr_auc", "mcc", "roc_auc")},
+        "metrics_semantics": metrics.get("metric_semantics", "ground_truth"),
+        "adapted": bool(metrics.get("adapted", False)),
         "split_strategy": (extra.get("split_strategy") or {}).get("strategy"),
         "temperature": norm_stats.get("temperature") if isinstance(norm_stats, dict) else None,
     }
@@ -2371,8 +2375,35 @@ def main():
                 live_sig["adapted_on"] = (
                     _file_sig(args.live_db) if os.path.exists(args.live_db)
                     else {"live_db": args.live_db})
+                # 适配版权重已微调，静态测试指标不再描述它：manifest 里如实标记
+                # adapted，指标改用实时留出集的伪标签一致性（非真值），
+                # 静态基准指标另存 static_reference 供参考
+                static_keys = ("accuracy", "precision", "recall", "f1",
+                               "pr_auc", "mcc", "roc_auc")
+                adapted_metrics = {
+                    "adapted": True,
+                    "metric_semantics": "pseudo_label_agreement",
+                    "is_ground_truth": False,
+                    "static_reference": {k: metrics.get(k) for k in static_keys},
+                }
+                for k in static_keys:
+                    if live_metrics.get(k) is not None:
+                        adapted_metrics[k] = live_metrics[k]
+                adapted_extra = dict(extra)
+                adapted_extra.update({
+                    "adapted": True,
+                    "metric_semantics": "pseudo_label_agreement",
+                    "is_ground_truth": False,
+                    "adaptation": {
+                        "method": live_metrics.get("adaptation"),
+                        "epochs": live_metrics.get("finetune_epochs"),
+                        "flows": live_metrics.get("train_flows"),
+                        "drift": live_metrics.get("drift"),
+                    },
+                })
                 saved = save_model_version(
-                    args.model_dir, model, live_sig, metrics, norm_stats, extra)
+                    args.model_dir, model, live_sig, adapted_metrics, norm_stats,
+                    adapted_extra)
                 adapted_info = {"version": saved["version"], "path": saved["path"],
                                 "created_at": saved["created_at"]}
                 print(f"[+] Saved adapted model version {saved['version']} -> "
