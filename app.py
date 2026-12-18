@@ -464,7 +464,8 @@ def _edge_risk_score(dst_port, duration, orig_bytes):
 
 
 def reconstruct_attack_chains(db: Session, seed_ips=None, max_depth=5, max_chains=5,
-                              min_step_score=0.25, time_window_minutes=180):
+                              min_step_score=0.25, time_window_minutes=180,
+                              max_expansions=20000):
     """从流量日志 + 告警种子重建多跳攻击链（M-22）。
 
     与 vm_main_remote.infer_attack_chains 的区别：
@@ -528,13 +529,17 @@ def reconstruct_attack_chains(db: Session, seed_ips=None, max_depth=5, max_chain
 
     chains = []
     seen_paths = set()
+    expansions = 0
     for seed in seeds[:10]:
         stack = [([], seed, None)]
-        while stack:
+        while stack and expansions < max_expansions:
             path, current, last_ts = stack.pop()
             if len(path) >= max_depth:
                 continue
             for hop in out_adj.get(current, []):
+                expansions += 1
+                if expansions > max_expansions:
+                    break
                 if hop["score"] < min_step_score:
                     continue
                 if last_ts is not None and hop["ts"] < last_ts:
@@ -968,8 +973,8 @@ def get_attack_chains(db: Session = Depends(get_db)):
 
 class ReconstructRequest(BaseModel):
     seed_ips: list[str] | None = None
-    max_depth: int = 5
-    max_chains: int = 5
+    max_depth: int = Field(default=5, ge=1, le=10)
+    max_chains: int = Field(default=5, ge=1, le=50)
 
 
 @app.post("/api/attack_chains/reconstruct")
@@ -980,7 +985,8 @@ def reconstruct_chains_endpoint(req: ReconstructRequest | None = None,
     chains = reconstruct_attack_chains(db, seed_ips=req.seed_ips,
                                        max_depth=req.max_depth,
                                        max_chains=req.max_chains)
-    stored = store_inferred_chains(db, chains) if chains else 0
+    # 与 _run_analysis_impl 保持一致：即使本次没重建出链，也要清掉旧的 inferred 链
+    stored = store_inferred_chains(db, chains)
     return {
         "status": "success",
         "chains": [

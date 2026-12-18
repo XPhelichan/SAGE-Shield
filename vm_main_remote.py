@@ -373,7 +373,9 @@ def build_graph(node_ips, edges_df, use_temporal=None):
     }
     return {"x": x, "src": src, "dst": dst, "e_feat": e_feat, "ts": ts,
             "out_deg": out_deg, "in_deg": in_deg,
-            "dst_port": dport, "src_port": sport, "proto": proto, "stats": stats}
+            "dst_port": dport, "src_port": sport, "proto": proto, "stats": stats,
+            # 保留下来的边在原始 edges_df 中的位置（行被跳过时用于回查原始行）
+            "row_index": np.flatnonzero(keep.to_numpy())}
 
 
 def _temporal_features(src, dst, ts):
@@ -1605,7 +1607,8 @@ def _classify_step(dst_port, proto, step_order):
 
 
 def infer_attack_chains(edges_df, results, edge_probs, src, dst, live_ips,
-                        max_chains=3, max_steps=5, edge_threshold=0.4):
+                        max_chains=3, max_steps=5, edge_threshold=0.4,
+                        row_index=None):
     """由「边级概率 + 时间顺序」从图中推算多跳攻击链（M-11）。
 
     旧流程里的攻击链全部来自 `generate_attack_chains.py` 的脚本注入，
@@ -1649,7 +1652,10 @@ def infer_attack_chains(edges_df, results, edge_probs, src, dst, live_ips,
                 break
             edge_i = candidates[0]
             nxt = int(dst[edge_i])
-            row = edges_df.iloc[edge_i]
+            # build_graph 可能跳过端点不在节点表里的边，此时 edge_i 不再等于
+            # edges_df 的行位置，需要按 row_index 回查原始行
+            row_pos = int(row_index[edge_i]) if row_index is not None else edge_i
+            row = edges_df.iloc[row_pos]
             steps.append({
                 "step_order": step,
                 "attacker_ip": name_by_index[current],
@@ -1994,7 +2000,8 @@ def infer_live(model, norm_stats, db_path, epochs=40, lr=0.005):
     results = aggregate_node_scores(num_nodes, graph["out_deg"], graph["in_deg"],
                                     probs, src, live_ips, attackers)
 
-    chains_out = infer_attack_chains(edges, results, probs, src, dst, live_ips)
+    chains_out = infer_attack_chains(edges, results, probs, src, dst, live_ips,
+                                     row_index=graph.get("row_index"))
 
     # M-20：边级可解释性（关键流与关键邻居）
     try:
